@@ -1,0 +1,13 @@
+# @package _global_
+
+defaults:
+  - /experiment/equipocket_baselines/default
+
+baseline_name: gat
+
+model:
+  backbone:
+    global_structure_modeling: gat
+    global_structure_kwargs:
+      gat_depth: 3
+

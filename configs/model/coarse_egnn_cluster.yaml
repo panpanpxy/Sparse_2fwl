@@ -1,0 +1,83 @@
+# configs/model/coarse_egnn_cluster.yaml
+
+_target_: src.wrappers.coarse_cluster_bindingsites.CoarseClusterBindingSitesWrapper
+_recursive_: false
+
+compile: false
+
+scaling_factor: 5.0
+threshold: 4
+seg_threshold: 0.5
+
+monitor: val/proposal_top8_recall_16A
+interval: epoch
+frequency: ${trainer.check_val_every_n_epoch}
+
+loss:
+  _target_: src.wrappers.coarse_cluster_bindingsites.CoarseClusterLoss
+  segmentation_loss:
+    _target_: src.modules.losses.DiceLoss
+
+  dice_weight: 1.0
+  bce_weight: 0.5
+  pos_weight: 4.0
+  heatmap_weight: 0.2
+  heatmap_sigma: 8.0
+
+backbone:
+  _target_: src.models.coarse_to_fine.coarse_egnn_seg.CoarseEGNNSegmentation
+
+  input_features: 1301
+  node_features: 128
+  edge_features: 1
+  hidden_features: 128
+  out_features: 128
+  num_layers: 5
+
+  dropout: 0.1
+  residual: true
+
+  # Important fix:
+  # coarse segmentation does not need neural coordinate drift.
+  update_coords: false
+
+  act:
+    _target_: torch.nn.SiLU
+    _partial_: true
+
+  node_aggr:
+    _target_: torch_geometric.nn.MeanAggregation
+    _partial_: true
+
+  cord_aggr:
+    _target_: torch_geometric.nn.MeanAggregation
+    _partial_: true
+
+  norm_coords: true
+  norm_coors_scale_init: 0.01
+  norm_feats: true
+  initialization_gain: 1.0
+
+proposal:
+  max_centers: 16
+  candidate_pool_topk: 512
+  min_prob: 0.0
+  center_radius: 6.0
+  suppression_radius: 10.0
+  weight_power: 2.0
+  min_cluster_size: 1
+
+optimizer:
+  _target_: torch.optim.AdamW
+  _partial_: true
+  lr: 0.0001
+  weight_decay: 0.01
+
+ema: null
+
+scheduler:
+  _target_: torch.optim.lr_scheduler.ReduceLROnPlateau
+  _partial_: true
+  mode: max
+  patience: 20
+  factor: 0.1

@@ -38,6 +38,34 @@ class DiceLoss(torch.nn.Module):
         return 1 - dice_coef
 
 
+class DiceBCELoss(torch.nn.Module):
+    """Class-imbalance-aware residue segmentation loss."""
+
+    def __init__(
+        self,
+        dice_weight: float = 1.0,
+        bce_weight: float = 1.0,
+        smooth: float = 1.0,
+        pos_weight=None,
+    ):
+        super().__init__()
+        self.dice_weight = dice_weight
+        self.bce_weight = bce_weight
+        self.dice = DiceLoss(smooth=smooth)
+        self.register_buffer(
+            "pos_weight",
+            None if pos_weight is None else torch.tensor(float(pos_weight)),
+        )
+
+    def forward(self, input: Tensor, targets: Tensor) -> Tensor:
+        bce = torch.nn.functional.binary_cross_entropy_with_logits(
+            input.view(-1),
+            targets.view(-1),
+            pos_weight=self.pos_weight,
+        )
+        return self.dice_weight * self.dice(input, targets) + self.bce_weight * bce
+
+
 class ConfidenceLoss(torch.nn.Module):
     def __init__(self, gamma=4, c0=0.001):
         super(ConfidenceLoss, self).__init__()

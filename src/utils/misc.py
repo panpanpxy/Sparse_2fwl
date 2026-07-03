@@ -1,3 +1,4 @@
+from collections.abc import Mapping
 from typing import Dict
 
 import numpy as np
@@ -19,11 +20,17 @@ except Exception:
 
 
 def calc_group_var(pos: Tensor, index: Tensor) -> Tensor:
-    out = pos.new_zeros(int(index.max().item()) + 1, pos.shape[-1])
-    means = torch.index_reduce(out, 0, index, pos, "mean", include_self=False)
-    means_x2 = torch.index_reduce(out, 0, index, pos**2, "mean", include_self=False)
-    var = means_x2 - means**2
-    return var
+    # Accumulate moments in FP32 because autocast may promote ``pos**2`` while
+    # leaving the reduction destination in FP16/BF16.
+    pos_float = pos.float()
+    out = pos_float.new_zeros(int(index.max().item()) + 1, pos.shape[-1])
+    means = torch.index_reduce(
+        out, 0, index, pos_float, "mean", include_self=False
+    )
+    means_x2 = torch.index_reduce(
+        out, 0, index, pos_float.square(), "mean", include_self=False
+    )
+    return (means_x2 - means.square()).clamp_min(0.0)
 
 
 def multi_predictions(model: nn.Module, batch: Dict[str, Tensor], num_cycles: int):
@@ -102,9 +109,57 @@ def _length_of(item):
     return None
 
 
+def _iter_prediction_dicts(predictions):
+    """Yield prediction dictionaries from common Lightning predict output shapes."""
+    if isinstance(predictions, Mapping):
+        yield predictions
+        return
+
+    for batch in predictions:
+        if isinstance(batch, Mapping):
+            yield batch
+            continue
+
+        if isinstance(batch, (list, tuple)):
+            for pred in batch:
+                if not isinstance(pred, Mapping):
+                    raise TypeError(
+                        "Expected each prediction item to be a dict-like object, "
+                        f"got {type(pred).__name__} inside {type(batch).__name__}."
+                    )
+                yield pred
+            continue
+
+        raise TypeError(
+            "Expected trainer.predict output to contain dicts or lists of dicts, "
+            f"got {type(batch).__name__}."
+        )
+
+
+def _prediction_row_count(norm):
+    """Choose the per-prediction row count, preferring coordinate rows."""
+    for key in ("coords", "coord", "xyz"):
+        if key in norm:
+            length = _length_of(norm[key])
+            if length is not None:
+                return length
+
+    candidate_lengths = [_length_of(v) for v in norm.values()]
+    candidate_lengths = [L for L in candidate_lengths if L is not None]
+    if not candidate_lengths:
+        return 1
+
+    # Prefer the most common length; when tied, use the larger one. This keeps
+    # primary prediction rows when optional debug fields have shorter length.
+    return max(
+        set(candidate_lengths),
+        key=lambda length: (candidate_lengths.count(length), length),
+    )
+
+
 def predictions_to_df(predictions):
     """
-    Convert nested list of prediction dicts (e.g., Lightning .predict output)
+    Convert prediction dicts or nested prediction dicts from Lightning .predict
     into a flat pandas DataFrame without hard-coding field names.
 
     - One row per item.
@@ -115,139 +170,129 @@ def predictions_to_df(predictions):
     """
     rows = []
 
-    for batch in predictions:
-        for pred in batch:
-            # Normalize all values first
-            norm = {k: _to_numpy(v) for k, v in pred.items()}
+    for pred in _iter_prediction_dicts(predictions):
+        # Normalize all values first
+        norm = {k: _to_numpy(v) for k, v in pred.items()}
 
-            # Determine row count N from any sequence/array value
-            candidate_lengths = [_length_of(v) for v in norm.values()]
-            candidate_lengths = [L for L in candidate_lengths if L is not None]
-            if not candidate_lengths:
-                # No per-item fields; treat as a single-row prediction
-                N = 1
-            else:
-                # Validate that all per-item fields agree on N
-                N = candidate_lengths[0]
-                for L in candidate_lengths[1:]:
-                    if L != N:
-                        raise ValueError(
-                            f"Inconsistent per-item lengths "
-                            f"in prediction: {candidate_lengths}"
-                        )
+        # Determine row count N from primary prediction fields. Optional debug
+        # fields, such as initial virtual-node positions, may have shorter length.
+        N = _prediction_row_count(norm)
 
-            # Prepare per-item values (broadcast scalars)
-            # Build column fragments for each key
-            per_item_columns = {}  # key -> list/np array of length N (1D)
-            multi_col_blocks = {}  # key -> 2D array (N, D)
+        # Prepare per-item values (broadcast scalars)
+        # Build column fragments for each key
+        per_item_columns = {}  # key -> list/np array of length N (1D)
+        multi_col_blocks = {}  # key -> 2D array (N, D)
 
-            for key, val in norm.items():
-                L = _length_of(val)
+        for key, val in norm.items():
+            L = _length_of(val)
+            if L is not None and L != N:
+                # Keep the main prediction table usable even when auxiliary
+                # debug fields are stored at a different granularity.
+                continue
 
-                if L is None:
-                    # scalar-like or None -> broadcast
-                    if _is_scalar_like(val) or val is None:
-                        per_item_columns[key] = [val] * N
-                    else:
-                        # Unknown type: store repr and broadcast
-                        per_item_columns[key] = [repr(val)] * N
-                    continue
-
-                # numpy arrays
-                if isinstance(val, np.ndarray):
-                    if val.ndim == 1:
-                        # shape: (N,)
-                        if val.shape[0] != N:
-                            raise ValueError(
-                                f"Field '{key}' length {val.shape[0]} != {N}"
-                            )
-                        per_item_columns[key] = val
-                    elif val.ndim == 2:
-                        # shape: (N, D)
-                        if val.shape[0] != N:
-                            raise ValueError(
-                                f"Field '{key}' length {val.shape[0]} != {N}"
-                            )
-                        multi_col_blocks[key] = val
-                    else:
-                        # Higher dims -> flatten last dims
-                        flat = val.reshape(val.shape[0], -1)
-                        if flat.shape[0] != N:
-                            raise ValueError(
-                                f"Field '{key}' length {flat.shape[0]} != {N}"
-                            )
-                        multi_col_blocks[key] = flat
-                    continue
-
-                # lists/tuples
-                if isinstance(val, (list, tuple)):
-                    # List of scalars -> 1D
-                    if len(val) == 0:
-                        per_item_columns[key] = [None] * N
-                    else:
-                        first = val[0]
-                        if _is_scalar_like(first) or first is None:
-                            if len(val) != N:
-                                raise ValueError(
-                                    f"Field '{key}' length {len(val)} != {N}"
-                                )
-                            per_item_columns[key] = list(val)
-                        else:
-                            # List of vectors -> try to convert to 2D array
-                            arr = np.array(val)
-                            if arr.ndim == 1:
-                                # ragged; fallback to string repr
-                                per_item_columns[key] = [repr(v) for v in val]
-                            else:
-                                if arr.shape[0] != N:
-                                    raise ValueError(
-                                        f"Field '{key}' length {arr.shape[0]} != {N}"
-                                    )
-                                multi_col_blocks[key] = arr
-                    continue
-
-                # pandas Series
-                if isinstance(val, pd.Series):
-                    if len(val) != N:
-                        raise ValueError(f"Field '{key}' length {len(val)} != {N}")
-                    per_item_columns[key] = val.values
-                    continue
-
-                # Fallback: repr per item
-                per_item_columns[key] = [repr(v) for v in val]
-
-            # Build rows
-            # Start with 1D columns
-            base = {
-                k: (list(v) if isinstance(v, np.ndarray) else v)
-                for k, v in per_item_columns.items()
-            }
-
-            # Expand multi-column blocks
-            for key, block in multi_col_blocks.items():
-                block = np.asarray(block)
-                d = block.shape[1] if block.ndim >= 2 else 1
-
-                # Friendly naming for 3D coordinates
-                if key.lower() in {"coords", "coord", "xyz"} and d == 3:
-                    base["x"] = block[:, 0].astype(float).tolist()
-                    base["y"] = block[:, 1].astype(float).tolist()
-                    base["z"] = block[:, 2].astype(float).tolist()
+            if L is None:
+                # scalar-like or None -> broadcast
+                if _is_scalar_like(val) or val is None:
+                    per_item_columns[key] = [val] * N
                 else:
-                    for j in range(d):
-                        base[f"{key}_{j}"] = block[:, j].tolist()
+                    # Unknown type: store repr and broadcast
+                    per_item_columns[key] = [repr(val)] * N
+                continue
 
-            # Now create N row dicts
-            for i in range(N):
-                row = {
-                    col: (vals[i] if isinstance(vals, list) else vals[i])
-                    for col, vals in base.items()
-                }
-                # Cast floatable numeric arrays to float where sensible
-                for col, val in list(row.items()):
-                    if isinstance(val, (np.floating, np.integer, np.bool_)):
-                        row[col] = val.item()
-                rows.append(row)
+            # numpy arrays
+            if isinstance(val, np.ndarray):
+                if val.ndim == 1:
+                    # shape: (N,)
+                    if val.shape[0] != N:
+                        raise ValueError(
+                            f"Field '{key}' length {val.shape[0]} != {N}"
+                        )
+                    per_item_columns[key] = val
+                elif val.ndim == 2:
+                    # shape: (N, D)
+                    if val.shape[0] != N:
+                        raise ValueError(
+                            f"Field '{key}' length {val.shape[0]} != {N}"
+                        )
+                    multi_col_blocks[key] = val
+                else:
+                    # Higher dims -> flatten last dims
+                    flat = val.reshape(val.shape[0], -1)
+                    if flat.shape[0] != N:
+                        raise ValueError(
+                            f"Field '{key}' length {flat.shape[0]} != {N}"
+                        )
+                    multi_col_blocks[key] = flat
+                continue
+
+            # lists/tuples
+            if isinstance(val, (list, tuple)):
+                # List of scalars -> 1D
+                if len(val) == 0:
+                    per_item_columns[key] = [None] * N
+                else:
+                    first = val[0]
+                    if _is_scalar_like(first) or first is None:
+                        if len(val) != N:
+                            raise ValueError(
+                                f"Field '{key}' length {len(val)} != {N}"
+                            )
+                        per_item_columns[key] = list(val)
+                    else:
+                        # List of vectors -> try to convert to 2D array
+                        arr = np.array(val)
+                        if arr.ndim == 1:
+                            # ragged; fallback to string repr
+                            per_item_columns[key] = [repr(v) for v in val]
+                        else:
+                            if arr.shape[0] != N:
+                                raise ValueError(
+                                    f"Field '{key}' length {arr.shape[0]} != {N}"
+                                )
+                            multi_col_blocks[key] = arr
+                continue
+
+            # pandas Series
+            if isinstance(val, pd.Series):
+                if len(val) != N:
+                    raise ValueError(f"Field '{key}' length {len(val)} != {N}")
+                per_item_columns[key] = val.values
+                continue
+
+            # Fallback: repr per item
+            per_item_columns[key] = [repr(v) for v in val]
+
+        # Start with 1D columns
+        base = {
+            k: (list(v) if isinstance(v, np.ndarray) else v)
+            for k, v in per_item_columns.items()
+        }
+
+        # Expand multi-column blocks
+        for key, block in multi_col_blocks.items():
+            block = np.asarray(block)
+            d = block.shape[1] if block.ndim >= 2 else 1
+
+            # Friendly naming for 3D coordinates
+            if key.lower() in {"coords", "coord", "xyz"} and d == 3:
+                base["x"] = block[:, 0].astype(float).tolist()
+                base["y"] = block[:, 1].astype(float).tolist()
+                base["z"] = block[:, 2].astype(float).tolist()
+            else:
+                for j in range(d):
+                    base[f"{key}_{j}"] = block[:, j].tolist()
+
+        # Now create N row dicts
+        for i in range(N):
+            row = {
+                col: (vals[i] if isinstance(vals, list) else vals[i])
+                for col, vals in base.items()
+            }
+            # Cast floatable numeric arrays to float where sensible
+            for col, val in list(row.items()):
+                if isinstance(val, (np.floating, np.integer, np.bool_)):
+                    row[col] = val.item()
+            rows.append(row)
 
     return pd.DataFrame(rows)
 

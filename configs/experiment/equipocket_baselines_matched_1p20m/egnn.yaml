@@ -1,0 +1,14 @@
+# @package _global_
+
+# Parameter-matched EGNN candidate for the 1.20M VN-EGNN target.
+defaults:
+  - /experiment/equipocket_baselines/egnn
+
+baseline_name: egnn_matched_1p20m
+
+model:
+  backbone:
+    out_features: 312
+    global_structure_kwargs:
+      egnn_depth: 1
+

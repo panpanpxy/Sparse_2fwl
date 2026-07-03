@@ -1,0 +1,23 @@
+# @package _global_
+
+defaults:
+  - default
+  - override /model: sparse_2fwl
+
+logger:
+  wandb:
+    name: sparse_2fwl_${train_valid_split}
+    project: vnegnn
+
+# These edges directly define the sparse pair set P.
+data:
+  graph_info:
+    max_neighbours: 24
+    number_of_global_nodes: 8
+    neigh_dist_cutoff: 12
+  # Pair/triangle construction currently runs per batch in Python.
+  batch_size: 1
+
+trainer:
+  precision: 16-mixed
+  accumulate_grad_batches: 4

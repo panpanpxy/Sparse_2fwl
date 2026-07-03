@@ -1,0 +1,14 @@
+# @package _global_
+
+# Parameter-matched GAT candidate for the 1.20M VN-EGNN target.
+defaults:
+  - /experiment/equipocket_baselines/gat
+
+baseline_name: gat_matched_1p20m
+
+model:
+  backbone:
+    out_features: 404
+    global_structure_kwargs:
+      gat_depth: 5
+

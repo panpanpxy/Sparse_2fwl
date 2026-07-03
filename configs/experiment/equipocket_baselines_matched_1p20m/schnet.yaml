@@ -1,0 +1,14 @@
+# @package _global_
+
+# Parameter-matched SchNet candidate for the 1.20M VN-EGNN target.
+defaults:
+  - /experiment/equipocket_baselines/schnet
+
+baseline_name: schnet_matched_1p20m
+
+model:
+  backbone:
+    out_features: 354
+    global_structure_kwargs:
+      schnet_depth: 2
+

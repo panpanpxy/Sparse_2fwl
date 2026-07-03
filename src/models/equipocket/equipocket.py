@@ -11,6 +11,17 @@ from torch_geometric.nn import MLP, global_max_pool, global_mean_pool, radius_gr
 from .baseline_models import Baseline_Models
 
 
+GLOBAL_STRUCTURE_PRESETS = {
+    "gat": {"gat_depth": 3},
+    "gcn": {"gcn_depth": 3},
+    "gat_gcn": {"gat_depth": 1, "gcn_depth": 2},
+    "gcn2": {"gcn2_depth": 3},
+    "schnet": {"schnet_depth": 3},
+    "egnn": {"egnn_depth": 3},
+    "gat_egnn": {"gat_depth": 1, "egnn_depth": 3},
+}
+
+
 def get_cutoff_ratio(pos, cutoff, surface_egnn_depth):
     all_ratio = []
     dist = torch.cdist(pos, pos)
@@ -37,6 +48,7 @@ class EquiPocket(nn.Module):
         dense_attention=True,
         out_depth=2,
         out_features=128,
+        global_structure_kwargs=None,
     ):
         super(EquiPocket, self).__init__()
         self.dense_attention = dense_attention
@@ -47,6 +59,7 @@ class EquiPocket(nn.Module):
         self.cutoff = cutoff
         self.out_depth = out_depth
         self.out_features = out_features
+        self.global_structure_kwargs = dict(global_structure_kwargs or {})
         atom_channels = 16
         bond_channels = 16
         trans_input_features = 0
@@ -68,16 +81,30 @@ class EquiPocket(nn.Module):
             )
             trans_input_features += 2 * out_features
         # global_structure_modeling
-        if self.global_structure_modeling == "gat_egnn":
+        if self.global_structure_modeling is not False:
+            model_name = str(self.global_structure_modeling).lower().replace("+", "_")
+            if model_name not in GLOBAL_STRUCTURE_PRESETS:
+                valid_names = ", ".join(GLOBAL_STRUCTURE_PRESETS)
+                raise ValueError(
+                    f"Unknown global_structure_modeling '{model_name}'. "
+                    f"Choose one of: {valid_names}"
+                )
+            baseline_kwargs = {
+                **GLOBAL_STRUCTURE_PRESETS[model_name],
+                **self.global_structure_kwargs,
+            }
             self.global_structure_modeling_model = Baseline_Models(
                 atom_channels=atom_channels,
                 bond_channels=bond_channels,
                 out_features=out_features,
-                gat_depth=1,
-                gcn_depth=0,
-                egnn_depth=3,
+                **baseline_kwargs,
             )
             trans_input_features += out_features
+        if trans_input_features == 0:
+            raise ValueError(
+                "At least one of local_geometric_modeling or "
+                "global_structure_modeling must be enabled."
+            )
         # concat feautres
         self.trans_geo_feature = MLP(
             in_channels=trans_input_features,

@@ -5,6 +5,7 @@ Command-line tool for generating ESM embeddings from protein PDB files.
 
 import os
 from pathlib import Path
+from typing import Optional
 
 import click
 import esm
@@ -12,9 +13,131 @@ import h5py
 import numpy as np
 import torch
 from Bio.PDB import PDBParser
-from Bio.SeqUtils import seq1
 from joblib import Parallel, delayed
 from tqdm.auto import tqdm
+
+
+AA3_TO_1 = {
+    "ALA": "A",
+    "ARG": "R",
+    "ASN": "N",
+    "ASP": "D",
+    "CYS": "C",
+    "GLN": "Q",
+    "GLU": "E",
+    "GLY": "G",
+    "HIS": "H",
+    "ILE": "I",
+    "LEU": "L",
+    "LYS": "K",
+    "MET": "M",
+    "PHE": "F",
+    "PRO": "P",
+    "SER": "S",
+    "THR": "T",
+    "TRP": "W",
+    "TYR": "Y",
+    "VAL": "V",
+    # Common modified residues with a clear canonical amino-acid equivalent.
+    "MSE": "M",
+    "SEC": "C",
+    "PYL": "K",
+}
+
+
+def extract_sequence_from_pdb_lines(
+    pdb_path: Path,
+) -> tuple[str, list[tuple[str, str]]]:
+    """Extract residue sequences directly from ATOM records.
+
+    Bio.PDB fails hard on some malformed coordinate lines. ESM only needs the
+    residue sequence, so this fallback parses the ATOM records directly instead
+    of rejecting the whole protein. It prefers CA records to match downstream
+    residue-level graph construction and falls back to the first atom per
+    residue when CA names are unavailable or malformed.
+    """
+    ca_records: list[tuple[str, str, str, str]] = []
+    residue_records: list[tuple[str, str, str, str]] = []
+
+    with open(pdb_path, "r") as f:
+        for raw_line in f:
+            line = raw_line.lstrip()
+            if not line.startswith(("ATOM", "HETATM")):
+                continue
+
+            atom_name, res_name, chain_id, resseq, icode = parse_pdb_atom_record(line)
+            if res_name is None:
+                continue
+
+            if parse_standard_residue(res_name) is None:
+                continue
+
+            record = (chain_id or "A", resseq, icode, res_name)
+            residue_records.append(record)
+            if atom_name == "CA":
+                ca_records.append(record)
+
+    records = ca_records if ca_records else residue_records
+    chain_sequences: dict[str, list[str]] = {}
+    seen_residues = set()
+
+    for chain_id, resseq, icode, res_name in records:
+        residue_key = (chain_id, resseq, icode)
+        if residue_key in seen_residues:
+            continue
+
+        aa_1letter = parse_standard_residue(res_name)
+        if aa_1letter is None:
+            continue
+
+        seen_residues.add(residue_key)
+        chain_sequences.setdefault(chain_id, []).append(aa_1letter)
+
+    ordered_chains = [(chain, "".join(seq)) for chain, seq in chain_sequences.items()]
+    full_sequence = "".join(seq for _, seq in ordered_chains)
+    return full_sequence, ordered_chains
+
+
+def parse_pdb_atom_record(line: str) -> tuple[str, Optional[str], str, str, str]:
+    """Parse an ATOM/HETATM line using fixed columns, then token fallback."""
+    fixed_atom = line[12:16].strip()
+    fixed_res = line[17:20].strip()
+    fixed_chain = line[21].strip() or "A"
+    fixed_resseq = line[22:26].strip()
+    fixed_icode = line[26].strip()
+
+    if fixed_resseq and parse_standard_residue(fixed_res) is not None:
+        return fixed_atom, fixed_res, fixed_chain, fixed_resseq, fixed_icode
+
+    fields = line.split()
+    if len(fields) < 5:
+        return fixed_atom, None, fixed_chain, fixed_resseq, fixed_icode
+
+    atom_name = fields[2]
+    res_name = fields[3]
+    chain_id = "A"
+    resseq = ""
+
+    if len(fields) >= 6:
+        if len(fields[4]) == 1 and not fields[4].lstrip("-").isdigit():
+            chain_id = fields[4]
+            resseq = fields[5]
+        else:
+            chain_resseq = fields[4]
+            if chain_resseq and chain_resseq[0].isalpha():
+                chain_id = chain_resseq[0]
+                resseq = chain_resseq[1:]
+            else:
+                resseq = chain_resseq
+
+    if not resseq:
+        resseq = fixed_resseq or str(len(fields))
+
+    return atom_name, res_name, chain_id, resseq, ""
+
+
+def parse_standard_residue(res_name: str) -> Optional[str]:
+    return AA3_TO_1.get(res_name.strip().upper())
 
 
 def extract_sequence_from_pdb(pdb_path: Path) -> tuple[str, list[tuple[str, str]]]:
@@ -25,7 +148,10 @@ def extract_sequence_from_pdb(pdb_path: Path) -> tuple[str, list[tuple[str, str]
         tuple: (concatenated_sequence, list of (chain_id, chain_sequence) tuples)
     """
     parser = PDBParser(QUIET=True)
-    structure = parser.get_structure("protein", str(pdb_path))
+    try:
+        structure = parser.get_structure("protein", str(pdb_path))
+    except Exception:
+        return extract_sequence_from_pdb_lines(pdb_path)
 
     chain_sequences = []
     full_sequence = ""
@@ -38,7 +164,12 @@ def extract_sequence_from_pdb(pdb_path: Path) -> tuple[str, list[tuple[str, str]
                 if residue.id[0] == " ":  # Only standard residues
                     try:
                         aa_3letter = residue.resname
-                        aa_1letter = seq1(aa_3letter)
+                        aa_1letter = parse_standard_residue(aa_3letter)
+                        if aa_1letter is None:
+                            skipped_residues.append(
+                                f"{chain.id}:{residue.resname}{residue.id[1]}"
+                            )
+                            continue
 
                         # Skip residues without CA atoms
                         # (must match binding info extraction)
@@ -51,7 +182,7 @@ def extract_sequence_from_pdb(pdb_path: Path) -> tuple[str, list[tuple[str, str]
 
                         chain_seq += aa_1letter
                     except KeyError:
-                        # Non-standard amino acid that seq1() doesn't recognize
+                        # Non-standard amino acid.
                         skipped_residues.append(
                             f"{chain.id}:{residue.resname}{residue.id[1]}"
                         )
@@ -75,6 +206,9 @@ def extract_sequence_from_pdb(pdb_path: Path) -> tuple[str, list[tuple[str, str]
             f"Skipped {len(skipped_residues)} non-standard residues in "
             f"{pdb_path.name}: {residue_list}{extra_msg}"
         )
+
+    if not full_sequence:
+        return extract_sequence_from_pdb_lines(pdb_path)
 
     return full_sequence, chain_sequences
 
@@ -402,17 +536,33 @@ def generate_embeddings(
 
     # Filter out proteins without PDB files
     valid_proteins = [name for name in protein_names if name not in missing_files]
+    skipped_proteins = [
+        name
+        for name in valid_proteins
+        if (path / name / f"embeddings.{output_format}").exists()
+    ]
+    pending_proteins = [
+        name
+        for name in valid_proteins
+        if name not in skipped_proteins
+    ]
 
     if not valid_proteins:
         click.echo("No valid proteins found!")
         return
 
-    click.echo(f"Processing {len(valid_proteins)} proteins with PDB files")
+    click.echo(f"Processing {len(pending_proteins)} proteins with PDB files")
+    if skipped_proteins:
+        click.echo(f"Skipping {len(skipped_proteins)} proteins with existing embeddings")
+
+    if not pending_proteins:
+        click.echo("All valid proteins already have embeddings.")
+        exit(0)
 
     # Create batches of proteins
     batches = [
-        valid_proteins[i : i + batch_size]
-        for i in range(0, len(valid_proteins), batch_size)
+        pending_proteins[i : i + batch_size]
+        for i in range(0, len(pending_proteins), batch_size)
     ]
     click.echo(f"Created {len(batches)} batches of up to {batch_size} proteins each")
 
@@ -468,9 +618,9 @@ def generate_embeddings(
         click.echo(f"Error during processing: {e}")
         return
 
-    results = [all_results[name] for name in valid_proteins]
-    successful = [r for r in results if "Successfully" in r]
-    failed = [r for r in results if "Error" in r]
+    result_items = [(name, all_results[name]) for name in pending_proteins]
+    successful = [(name, r) for name, r in result_items if "Successfully" in r]
+    failed = [(name, r) for name, r in result_items if "Error" in r]
 
     click.echo("\n" + "=" * 50)
     click.echo("EMBEDDING GENERATION COMPLETE!")
@@ -479,13 +629,13 @@ def generate_embeddings(
 
     if verbose and successful:
         click.echo("\nSuccessful generations:")
-        for success in successful:
+        for protein_name, success in successful:
             click.echo(f"  ✓ {success}")
 
     if failed:
         click.echo("\nFailed generations:")
-        for failure in failed:
-            click.echo(f"  ✗ {failure}")
+        for protein_name, failure in failed:
+            click.echo(f"  ✗ {protein_name}: {failure}")
 
     if failed:
         click.echo(f"\nWarning: {len(failed)} embedding generations failed!")

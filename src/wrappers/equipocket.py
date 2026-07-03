@@ -13,6 +13,8 @@ from src.wrappers.base import WrapperBase
 
 allow_ops_in_compiled_graph()
 
+TEST_DATASET_NAMES = ("coach420", "holo4k", "pdbbind2020")
+
 
 class EquiPocketLoss(nn.Module):
     def __init__(
@@ -64,6 +66,12 @@ class EquiPocketWrapper(WrapperBase):
         )
         self.train_seg_metrics = metrics.clone(prefix="train/")
         self.val_seg_metrics = metrics.clone(prefix="val/")
+        self.test_seg_metrics = nn.ModuleDict(
+            {
+                dataset_name: metrics.clone(prefix=f"{dataset_name}/")
+                for dataset_name in TEST_DATASET_NAMES
+            }
+        )
 
     def forward(self, batch: Dict[str, Tensor]) -> Tensor:
         return self.backbone(batch)
@@ -96,6 +104,31 @@ class EquiPocketWrapper(WrapperBase):
 
         self.val_seg_metrics(y_hat.squeeze(), y)
         self.log_dict(self.val_seg_metrics, on_step=False, on_epoch=True)
+
+    def test_step(
+        self, batch: Dict[str, Tensor], batch_idx: int, dataloader_idx: int = 0
+    ) -> None:
+        loss, preds = self.model_step(batch)
+        dataset_name = TEST_DATASET_NAMES[dataloader_idx]
+        self.log_dict(
+            {f"{dataset_name}/{k}": v for k, v in loss.items()},
+            on_step=False,
+            on_epoch=True,
+            sync_dist=True,
+            batch_size=self.hparams.batch_size,
+            add_dataloader_idx=False,
+        )
+
+        y_hat, _ = preds
+        y = batch.y[batch["atom_in_surface"] == 1]
+        metrics = self.test_seg_metrics[dataset_name]
+        metrics(y_hat.squeeze(), y)
+        self.log_dict(
+            metrics,
+            on_step=False,
+            on_epoch=True,
+            add_dataloader_idx=False,
+        )
 
     def predict_step(
         self, batch: Dict[str, Tensor], batch_idx: int, dataloader_idx: int = 0

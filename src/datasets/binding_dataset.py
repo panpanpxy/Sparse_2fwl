@@ -86,6 +86,7 @@ class BindingDataset(InMemoryDataset):
                 binding_sites = binding_info["binding_site_centers"]
                 esm_features = np.load(path / "embeddings.npz")["residue_embeddings"]
                 res_depths = binding_info["res_depths"]
+                res_depths = self.sanitize_res_depths(res_depths, path.stem)
 
                 return create_hetero_graph(
                     protein_name=path.stem,
@@ -183,6 +184,34 @@ class BindingDataset(InMemoryDataset):
         graph["atom"].res_depths = graph["atom"].res_depths.float()
 
         return graph
+
+    @staticmethod
+    def sanitize_res_depths(res_depths: np.ndarray, protein_name: str) -> np.ndarray:
+        """Replace invalid residue depths while keeping BindingDataset usable.
+
+        Some processed PDBBind complexes have residue-depth calculation failures where
+        every residue depth is NaN. Residue depth is an auxiliary scalar feature, so we
+        fill invalid values instead of dropping an otherwise valid protein graph.
+        """
+        finite_mask = np.isfinite(res_depths)
+        if finite_mask.all():
+            return res_depths
+
+        fill_value = (
+            float(np.median(res_depths[finite_mask])) if finite_mask.any() else 0.0
+        )
+        log.warning(
+            "Replace %d invalid res_depth values with %.4f in %s",
+            int((~finite_mask).sum()),
+            fill_value,
+            protein_name,
+        )
+        return np.nan_to_num(
+            res_depths,
+            nan=fill_value,
+            posinf=fill_value,
+            neginf=fill_value,
+        )
 
     @staticmethod
     def random_edge_subset(edge_index: torch.Tensor, subsample_size: float):

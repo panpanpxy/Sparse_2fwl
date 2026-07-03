@@ -66,6 +66,71 @@ class embed_bond_chem(torch.nn.Module):
         return all_bond_embed
 
 
+class SchNetInteraction(nn.Module):
+    """Node-level continuous-filter interaction used by the SchNet baseline."""
+
+    def __init__(self, hidden_channels: int, num_gaussians: int):
+        super().__init__()
+        self.filter_network = nn.Sequential(
+            nn.Linear(num_gaussians, hidden_channels),
+            nn.SiLU(),
+            nn.Linear(hidden_channels, hidden_channels),
+        )
+        self.update_network = nn.Sequential(
+            nn.Linear(hidden_channels, hidden_channels),
+            nn.SiLU(),
+            nn.Linear(hidden_channels, hidden_channels),
+        )
+
+    def forward(
+        self, h: torch.Tensor, edge_index: torch.Tensor, rbf: torch.Tensor
+    ) -> torch.Tensor:
+        src, dst = edge_index
+        messages = h[src] * self.filter_network(rbf)
+        aggregated = h.new_zeros(h.shape)
+        aggregated.index_add_(0, dst, messages)
+        return h + self.update_network(aggregated)
+
+
+class SchNetNodeModel(nn.Module):
+    """SchNet-style encoder that returns one embedding per protein atom."""
+
+    def __init__(
+        self,
+        hidden_channels: int,
+        num_layers: int,
+        cutoff: float,
+        max_num_neighbors: int,
+        num_gaussians: int = 50,
+    ):
+        super().__init__()
+        self.cutoff = cutoff
+        self.max_num_neighbors = max_num_neighbors
+        self.gamma = 10.0 / cutoff
+        self.register_buffer("centers", torch.linspace(0.0, cutoff, num_gaussians))
+        self.interactions = nn.ModuleList(
+            SchNetInteraction(hidden_channels, num_gaussians)
+            for _ in range(num_layers)
+        )
+
+    def forward(
+        self, h: torch.Tensor, pos: torch.Tensor, batch: torch.Tensor
+    ) -> torch.Tensor:
+        edge_index = radius_graph(
+            pos,
+            r=self.cutoff,
+            batch=batch,
+            max_num_neighbors=self.max_num_neighbors,
+        )
+        src, dst = edge_index
+        distances = torch.linalg.vector_norm(pos[src] - pos[dst], dim=-1)
+        rbf = torch.exp(-self.gamma * (distances[:, None] - self.centers) ** 2)
+
+        for interaction in self.interactions:
+            h = interaction(h, edge_index, rbf)
+        return h
+
+
 class Baseline_Models(nn.Module):
     def __init__(
         self,
@@ -80,6 +145,7 @@ class Baseline_Models(nn.Module):
         dimenet_depth=0,
         egnn_depth=0,
         cutoff=5,
+        max_num_neighbors=8,
     ):
         super(Baseline_Models, self).__init__()
         self.gat_depth = gat_depth
@@ -89,6 +155,21 @@ class Baseline_Models(nn.Module):
         self.schnet_depth = schnet_depth
         self.dimenet_depth = dimenet_depth
         self.egnn_depth = egnn_depth
+        self.cutoff = cutoff
+        self.max_num_neighbors = max_num_neighbors
+        if not any(
+            depth > 0
+            for depth in (
+                gat_depth,
+                gcn_depth,
+                gin_depth,
+                gcn2_depth,
+                schnet_depth,
+                dimenet_depth,
+                egnn_depth,
+            )
+        ):
+            raise ValueError("At least one baseline model depth must be greater than 0.")
         # embed atom
         self.get_atom_embed = embed_atom_chem(
             atom_channels=atom_channels,
@@ -161,11 +242,14 @@ class Baseline_Models(nn.Module):
                     GCN2Conv(channels=out_features, alpha=0.5, shared_weights=False)
                 )
 
-        # #  schnet
-        # if self.schnet_depth > 0:
-        #     from .schnet import SchNet
-
-        #     self.schnet = SchNet(hidden_channels=out_features, cutoff=cutoff)
+        # schnet
+        if self.schnet_depth > 0:
+            self.schnet = SchNetNodeModel(
+                hidden_channels=out_features,
+                num_layers=self.schnet_depth,
+                cutoff=self.cutoff,
+                max_num_neighbors=self.max_num_neighbors,
+            )
 
         # #  dimenet
         # if self.dimenet_depth > 0:
@@ -223,7 +307,9 @@ class Baseline_Models(nn.Module):
         # schnet
         if self.schnet_depth > 0:
             node_embedding = self.schnet(
-                z=batch_data.x[:, 0], pos=batch_data.pos, batch=batch_data.batch
+                h=node_embedding,
+                pos=batch_data.pos,
+                batch=batch_data.batch,
             )
 
         # dimenet
@@ -238,7 +324,11 @@ class Baseline_Models(nn.Module):
             for i in batch_data.batch.unique():
                 tmp_node_embedding = node_embedding[batch_data.batch == i]
                 tmp_pos = batch_data.pos[batch_data.batch == i]
-                edge_index = radius_graph(tmp_pos, r=5, max_num_neighbors=8)
+                edge_index = radius_graph(
+                    tmp_pos,
+                    r=self.cutoff,
+                    max_num_neighbors=self.max_num_neighbors,
+                )
                 edge_attr = torch.ones_like(edge_index[0])
                 edge_attr = edge_attr.unsqueeze(dim=1)
                 tmp_node_embedding, tmp_pos = self.egnn(

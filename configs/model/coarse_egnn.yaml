@@ -1,0 +1,82 @@
+# configs/model/coarse_egnn.yaml
+
+_target_: src.wrappers.coarse_bindingsites.CoarseBindingSitesWrapper
+_recursive_: false
+
+compile: false
+scaling_factor: 5.0
+threshold: 4
+monitor: val/dcc_ranked
+interval: epoch
+frequency: ${trainer.check_val_every_n_epoch}
+seg_threshold: 0.5
+center_threshold: 4.0
+
+loss:
+  _target_: src.wrappers.coarse_bindingsites.CoarseBindingSitesLoss
+
+  segmentation_loss:
+    _target_: src.modules.losses.DiceLoss
+
+  center_loss:
+    _target_: src.modules.losses.HuberLoss
+
+  confidence_loss:
+    _target_: torch.nn.MSELoss
+
+  segmentation_loss_weight: 1.0
+  center_loss_weight: 1.0
+  confidence_loss_weight: 1.0
+
+  confidence_gamma: 4.0
+  confidence_c0: 0.001
+
+backbone:
+  _target_: src.models.coarse_to_fine.coarse_egnn.CoarseEGNNProposal
+
+  input_features: 1301
+  node_features: 128
+  edge_features: 1
+  hidden_features: 128
+  out_features: 128
+
+  num_layers: 5
+  num_candidates: 16
+
+  dropout: 0.1
+  residual: true
+  update_coords: true
+
+  act:
+    _target_: torch.nn.SiLU
+    _partial_: true
+
+  node_aggr:
+    _target_: torch_geometric.nn.MeanAggregation
+    _partial_: true
+
+  cord_aggr:
+    _target_: torch_geometric.nn.MeanAggregation
+    _partial_: true
+
+  norm_coords: true
+  norm_coors_scale_init: 0.01
+  norm_feats: true
+  initialization_gain: 1.0
+
+  use_residue_prob_in_attention: true
+
+optimizer:
+  _target_: torch.optim.AdamW
+  _partial_: true
+  lr: 0.0001
+  weight_decay: 0.01
+
+ema: null
+
+scheduler:
+  _target_: torch.optim.lr_scheduler.ReduceLROnPlateau
+  _partial_: true
+  mode: max
+  patience: 20
+  factor: 0.1

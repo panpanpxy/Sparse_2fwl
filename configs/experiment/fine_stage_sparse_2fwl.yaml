@@ -1,0 +1,40 @@
+# @package _global_
+
+defaults:
+  - default
+  - override /model: coarse_to_fine_fine
+
+fine_stage:
+  top_k: 16
+  crop_radius: 20.0
+  include_coarse_seg_prob: true
+  stage: "stage2"
+  p_tf_max: 0.75
+  p_tf_min: 0.25
+  stage2_epochs: ${trainer.max_epochs}
+  teacher_noise_sigma: 1.0
+  gamma: 4.0
+  c0: 0.001
+  lambda_seg: 1.0
+  lambda_dist: 1.0
+  lambda_conf: 1.0
+  freeze_coarse: true
+
+model:
+  fine_stage: ${fine_stage}
+
+logger:
+  wandb:
+    name: fine_stage_sparse_2fwl_${train_valid_split}
+    project: vnegnn
+
+data:
+  graph_info:
+    max_neighbours: 24
+    number_of_global_nodes: 8
+    neigh_dist_cutoff: 12
+  batch_size: 8
+
+trainer:
+  precision: 16-mixed
+  accumulate_grad_batches: 4

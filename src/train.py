@@ -96,6 +96,12 @@ def train(cfg: DictConfig) -> Tuple[Dict[str, Any], Dict[str, Any]]:
 
     train_metrics = trainer.callback_metrics
 
+    if cfg.get("validate"):
+        log.info("Starting validation!")
+        trainer.validate(model=model, datamodule=datamodule, ckpt_path=cfg.get("ckpt_path"))
+
+    val_metrics = trainer.callback_metrics
+
     if cfg.get("test"):
         log.info("Starting testing!")
         ckpt_path = (
@@ -114,7 +120,7 @@ def train(cfg: DictConfig) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     test_metrics = trainer.callback_metrics
 
     # merge train and test metrics
-    metric_dict = {**train_metrics, **test_metrics}
+    metric_dict = {**train_metrics, **val_metrics, **test_metrics}
 
     return metric_dict, object_dict
 

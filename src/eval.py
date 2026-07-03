@@ -1,4 +1,5 @@
 from pathlib import Path
+from collections.abc import Mapping
 from typing import Any, Dict, List, Tuple
 
 import hydra
@@ -36,6 +37,31 @@ from src.utils.misc import (  # noqa: E402
 )
 
 log = RankedLogger(__name__, rank_zero_only=True)
+
+
+def _prediction_debug_summary(predictions: Any, max_batches: int = 2) -> str:
+    parts = [f"type={type(predictions).__name__}"]
+    if not isinstance(predictions, list):
+        return ", ".join(parts)
+
+    parts.append(f"num_batches={len(predictions)}")
+    for batch_idx, batch_pred in enumerate(predictions[:max_batches]):
+        if isinstance(batch_pred, Mapping):
+            parts.append(
+                f"batch{batch_idx}=dict(keys={list(batch_pred.keys())})"
+            )
+            continue
+        if isinstance(batch_pred, (list, tuple)):
+            parts.append(f"batch{batch_idx}={type(batch_pred).__name__}(len={len(batch_pred)})")
+            if batch_pred:
+                first = batch_pred[0]
+                if isinstance(first, Mapping):
+                    parts.append(f"batch{batch_idx}.first_keys={list(first.keys())}")
+                else:
+                    parts.append(f"batch{batch_idx}.first_type={type(first).__name__}")
+            continue
+        parts.append(f"batch{batch_idx}=type({type(batch_pred).__name__})")
+    return ", ".join(parts)
 
 
 @task_wrapper
@@ -91,11 +117,23 @@ def evaluate(cfg: DictConfig) -> Tuple[Dict[str, Any], Dict[str, Any]]:
             model=model,
             dataloaders=dataloader,
             ckpt_path=cfg.ckpt_path,
+            weights_only=False,
         )
         predictions_df = predictions_to_df(predictions)
         predictions_df.to_csv(
             run_dir / f"predictions_{dataloader_name}.csv", index=False
         )
+        required_columns = {"protein_name", "x", "y", "z", "confidence_0"}
+        missing_columns = required_columns.difference(predictions_df.columns)
+        if missing_columns:
+            raise RuntimeError(
+                "Prediction dataframe is missing columns required for evaluation: "
+                f"{sorted(missing_columns)}. "
+                f"model={type(model).__module__}.{type(model).__name__}; "
+                f"df_shape={predictions_df.shape}; "
+                f"df_columns={list(predictions_df.columns)}; "
+                f"prediction_summary={_prediction_debug_summary(predictions)}"
+            )
 
         res = evaluate_all_proteins(
             df=predictions_df,

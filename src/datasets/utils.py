@@ -233,15 +233,23 @@ def create_hetero_graph(
 
     assert len(data["atom"].x) == len(data["atom"].pos) == len(data["atom"].y)
 
-    if (
-        data["atom"].x.isnan().any()
-        or data["atom"].pos.isnan().any()
-        or data["atom"].y.isnan().any()
-        or data["global_node"].x.isnan().any()
-        or data["global_node"].pos.isnan().any()
-        or data["atom"].res_depths.isnan().any()
-    ):
-        raise ValueError("Nans in the graph with protein name: %s", protein_name)
+    tensors_to_check = {
+        "atom.x": data["atom"].x,
+        "atom.pos": data["atom"].pos,
+        "atom.y": data["atom"].y,
+        "global_node.x": data["global_node"].x,
+        "global_node.pos": data["global_node"].pos,
+        "atom.res_depths": data["atom"].res_depths,
+    }
+    invalid_tensors = [
+        name
+        for name, tensor in tensors_to_check.items()
+        if not torch.isfinite(tensor).all()
+    ]
+    if invalid_tensors:
+        raise ValueError(
+            f"Invalid values in graph {protein_name}: {', '.join(invalid_tensors)}"
+        )
 
     data.protein_name = protein_name
     data.resnames = res_names

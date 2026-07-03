@@ -1,0 +1,15 @@
+# @package _global_
+
+defaults:
+  - /experiment/equipocket_baselines/default
+
+baseline_name: egnn
+
+model:
+  backbone:
+    global_structure_modeling: egnn
+    global_structure_kwargs:
+      egnn_depth: 3
+      cutoff: 5
+      max_num_neighbors: 8
+

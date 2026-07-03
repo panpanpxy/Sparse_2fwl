@@ -1,0 +1,14 @@
+# @package _global_
+
+# Parameter-matched GCN candidate for the 1.20M VN-EGNN target.
+defaults:
+  - /experiment/equipocket_baselines/gcn
+
+baseline_name: gcn_matched_1p20m
+
+model:
+  backbone:
+    out_features: 407
+    global_structure_kwargs:
+      gcn_depth: 4
+

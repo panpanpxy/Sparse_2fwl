@@ -31,7 +31,7 @@ seed: 42
 
 model:
   pred_cycles: 1
-  save_vn_initial_pos: true
+  save_vn_initial_pos: false
   cluster: null
 
 

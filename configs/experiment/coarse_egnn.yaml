@@ -1,0 +1,45 @@
+# @package _global_
+
+defaults:
+  - default
+  - override /model: coarse_egnn
+
+train_valid_split: scpdb
+
+logger:
+  wandb:
+    name: coarse_egnn_${train_valid_split}
+    project: vnegnn
+    tags:
+      - coarse-stage
+      - whole-protein-egnn
+      - proposal-network
+
+trainer:
+  max_epochs: 600
+  num_sanity_val_steps: 0
+  log_every_n_steps: 15
+  check_val_every_n_epoch: 5
+  gradient_clip_val: 1.0
+
+data:
+  root: ${paths.data_dir}/data
+
+model:
+  scaling_factor: 5.0
+  threshold: 4
+  seg_threshold: 0.5
+  center_threshold: 4.0
+  monitor: val/dcc_ranked
+
+  backbone:
+    num_layers: 5
+    num_candidates: 16
+    node_features: 128
+    hidden_features: 128
+    out_features: 128
+    dropout: 0.1
+
+  optimizer:
+    lr: 0.0001
+    weight_decay: 0.01

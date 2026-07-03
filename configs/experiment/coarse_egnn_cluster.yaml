@@ -1,0 +1,49 @@
+# configs/experiment/coarse_egnn_cluster.yaml
+
+# @package _global_
+
+defaults:
+  - default
+  - override /model: coarse_egnn_cluster
+  - _self_
+
+train_valid_split: scpdb
+
+logger:
+  wandb:
+    name: coarse_egnn_cluster_${train_valid_split}
+    project: vnegnn
+    tags:
+      - coarse-stage
+      - probability-clustering
+      - mean-shift
+      - whole-protein-egnn
+
+trainer:
+  max_epochs: 600
+  num_sanity_val_steps: 0
+  log_every_n_steps: 15
+  check_val_every_n_epoch: 5
+  gradient_clip_val: 1.0
+
+callbacks:
+  model_checkpoint:
+    monitor: val/proposal_top16_16A_recall
+    mode: max
+
+data:
+  root: ${paths.data_dir}/data
+  graph_info:
+    max_neighbours: 24
+    neigh_dist_cutoff: 12
+  batch_size: 8
+
+model:
+  monitor: val/proposal_top16_16A_recall
+
+  proposal:
+    max_centers: 16
+    prob_threshold: 0.25
+    bandwidth: 8.0
+    merge_threshold: 4.0
+    min_cluster_size: 3

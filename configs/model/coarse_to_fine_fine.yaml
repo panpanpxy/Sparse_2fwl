@@ -1,0 +1,59 @@
+_target_: src.wrappers.coarse_to_fine_fine.FineStageSparse2FWLWrapper
+_recursive_: false
+
+compile: false
+threshold: 4
+monitor: val/dcc_ranked
+interval: epoch
+frequency: ${trainer.check_val_every_n_epoch}
+
+coarse_ckpt_path: /path/to/coarse.ckpt
+coarse_wrapper_target: null
+coarse_confidence_is_logits: null
+
+fine_stage:
+  top_k: 16
+  crop_radius: 20.0
+  include_coarse_seg_prob: true
+  stage: "stage2"
+  p_tf_max: 0.75
+  p_tf_min: 0.25
+  stage2_epochs: ${trainer.max_epochs}
+  teacher_noise_sigma: 1.0
+  gamma: 4.0
+  c0: 0.001
+  lambda_seg: 1.0
+  lambda_dist: 1.0
+  lambda_conf: 1.0
+  freeze_coarse: true
+
+backbone:
+  _target_: src.models.sparse_2fwl.Sparse2FWLVNEGNN
+  input_features: 1302
+  hidden_features: 128
+  num_layers: 2
+  dropout: 0.1
+  num_rbf: 16
+  distance_cutoff: 12.0
+  triangle_cutoff: 1.0
+  k_p: 32
+  k_t: 8
+  triangle_chunk_size: 8192
+  triangle_index_chunk_size: 512
+  center_seg_guidance_weight: 1.0
+  center_seg_detach: true
+  center_use_initial_virtual_pos: true
+  debug_center_readout: false
+  weight_share: false
+
+  act:
+    _target_: torch.nn.SiLU
+    _partial_: true
+
+optimizer:
+  _target_: torch.optim.AdamW
+  _partial_: true
+  lr: 0.0001
+  weight_decay: 0.00001
+
+ema: null

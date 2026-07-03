@@ -1,0 +1,15 @@
+# @package _global_
+
+defaults:
+  - /experiment/equipocket_baselines/default
+
+baseline_name: schnet
+
+model:
+  backbone:
+    global_structure_modeling: schnet
+    global_structure_kwargs:
+      schnet_depth: 3
+      cutoff: 5
+      max_num_neighbors: 32
+

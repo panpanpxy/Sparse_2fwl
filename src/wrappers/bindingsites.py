@@ -287,20 +287,20 @@ class BindingSitesWrapper(WrapperBase):
         protein_names = batch["protein_name"]
 
         batch_outputs: List[Dict[str, Tensor]] = []
-        for batch_global_node, i in enumerate(batch_global_nodes.unique()):
-            s_coords = coords_global_nodes[batch_global_node == batch_global_nodes]
-            s_confs = pred_conf[batch_global_node == batch_global_nodes]
+        for protein_idx in batch_global_nodes.unique(sorted=True):
+            mask = batch_global_nodes == protein_idx
+            s_coords = coords_global_nodes[mask]
+            s_confs = pred_conf[mask].view(-1)
+            protein_idx_int = int(protein_idx.item())
 
             output_dict = {
-                "protein_name": [protein_names[i]] * s_coords.shape[0],
+                "protein_name": [protein_names[protein_idx_int]] * s_coords.shape[0],
                 "coords": s_coords,
-                "confidence": s_confs,
+                "confidence_0": s_confs,
             }
 
             if self.hparams.save_vn_initial_pos:
-                output_dict["vn_initial_pos"] = init_pos[
-                    batch_global_node == batch_global_nodes
-                ]
+                output_dict["vn_initial_pos"] = init_pos[mask]
             batch_outputs.append(output_dict)
 
         return batch_outputs

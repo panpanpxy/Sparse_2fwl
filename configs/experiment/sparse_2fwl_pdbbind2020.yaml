@@ -1,0 +1,16 @@
+# @package _global_
+
+defaults:
+  - sparse_2fwl
+  - override /data: default
+
+train_valid_split: pdbbind2020
+
+data:
+  _target_: src.datasets.binding_dataset.BindingPDBTrainDataModule
+  root: ${paths.data_dir}/equipocket
+  graph_info:
+    max_neighbours: 24
+    number_of_global_nodes: 8
+    neigh_dist_cutoff: 12
+  batch_size: 1

@@ -5,6 +5,7 @@ Command-line tool for extracting atom-level binding info from protein ligand com
 
 import os
 from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path
 from typing import List, Tuple
 
@@ -21,6 +22,25 @@ from tqdm.auto import tqdm
 rootutils.setup_root(__file__, indicator=".project-root", pythonpath=True)
 
 from src.utils.protein import read_molecule  # noqa: E402
+
+
+def parse_pdb_with_valid_coordinates(protein_path: Path) -> Structure:
+    """Parse a PDB after dropping ATOM/HETATM lines with malformed coordinates."""
+    valid_lines = []
+    with open(protein_path, "r") as f:
+        for line in f:
+            if line.startswith(("ATOM  ", "HETATM")):
+                try:
+                    float(line[30:38])
+                    float(line[38:46])
+                    float(line[46:54])
+                except ValueError:
+                    continue
+            valid_lines.append(line)
+
+    return PDBParser(QUIET=True).get_structure(
+        "protein", StringIO("".join(valid_lines))
+    )
 
 
 @dataclass
@@ -130,7 +150,7 @@ def process_single_complex(complex_path: Path, threshold: float = 4) -> bool:
         if not protein_path.exists():
             click.echo(f"Warning: {protein_path} not found, skipping {complex_path}")
             return False
-        protein = PDBParser().get_structure("protein", str(protein_path))
+        protein = parse_pdb_with_valid_coordinates(protein_path)
         protein_info = extract_protein_info(protein)
 
         ligand_paths = [

@@ -1,0 +1,23 @@
+# @package _global_
+
+defaults:
+  - /experiment/equipocket
+
+baseline_name: baseline
+
+logger:
+  wandb:
+    name: equipocket_${baseline_name}_${train_valid_split}
+
+data:
+  root: ${paths.data_dir}/data
+
+trainer:
+  strategy: auto
+  devices: 1
+
+model:
+  backbone:
+    local_geometric_modeling: false
+    surface_egnn_depth: 0
+    dense_attention: false

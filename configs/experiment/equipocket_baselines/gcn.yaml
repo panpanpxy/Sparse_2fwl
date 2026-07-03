@@ -1,0 +1,13 @@
+# @package _global_
+
+defaults:
+  - /experiment/equipocket_baselines/default
+
+baseline_name: gcn
+
+model:
+  backbone:
+    global_structure_modeling: gcn
+    global_structure_kwargs:
+      gcn_depth: 3
+

@@ -1,0 +1,57 @@
+_target_: src.wrappers.bindingsites.BindingSitesWrapper
+_recursive_: false
+
+# Sparse topology is assembled dynamically from each batched residue graph.
+compile: false
+scaling_factor: 5.0
+threshold: 4
+monitor: val/dcc_ranked
+interval: epoch
+frequency: ${trainer.check_val_every_n_epoch}
+cluster: null
+
+loss:
+  _target_: src.wrappers.bindingsites.BindingSitesLoss
+  global_node_pos_loss:
+    _target_: src.modules.losses.HuberLoss
+  confidence_loss:
+    _target_: src.modules.losses.ConfidenceLoss
+  segmentation_loss:
+    _target_: src.modules.losses.DiceBCELoss
+    dice_weight: 1.0
+    bce_weight: 1.0
+  global_node_pos_loss_weight: 1.0
+  confidence_loss_weight: 1.0
+  segmentation_loss_weight: 1.0
+backbone:
+  _target_: src.models.sparse_2fwl.Sparse2FWLVNEGNN
+  input_features: 1301
+  hidden_features: 128
+  # Approximately 1.4M trainable parameters with the settings below.
+  num_layers: 2
+  dropout: 0.1
+  num_rbf: 16
+  # BindingSitesWrapper divides coordinates by scaling_factor before the backbone.
+  distance_cutoff: 3.0
+  triangle_cutoff: 1.0
+  k_p: 16
+  k_t: 4
+  triangle_chunk_size: 8192
+  triangle_index_chunk_size: 512
+  center_seg_guidance_weight: 1.0
+  center_seg_detach: true
+  center_use_initial_virtual_pos: true
+  debug_center_readout: false
+  weight_share: false
+
+  act:
+    _target_: torch.nn.SiLU
+    _partial_: true
+
+optimizer:
+  _target_: torch.optim.AdamW
+  _partial_: true
+  lr: 0.0001
+  weight_decay: 0.00001
+
+ema: null
