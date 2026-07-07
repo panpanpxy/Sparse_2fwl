@@ -23,6 +23,13 @@ loss:
   global_node_pos_loss_weight: 1.0
   confidence_loss_weight: 1.0
   segmentation_loss_weight: 1.0
+  diversity_loss_weight: 0.005
+  diversity_tau: 1.0
+  diversity_confidence_weighted: true
+  diversity_detach_confidence: true
+  ranking_loss_weight: 0.01
+  ranking_distance_margin: 0.2
+  ranking_confidence_margin: 0.1
 backbone:
   _target_: src.models.sparse_2fwl.Sparse2FWLVNEGNN
   input_features: 1301
@@ -38,10 +45,15 @@ backbone:
   k_t: 4
   triangle_chunk_size: 8192
   triangle_index_chunk_size: 512
-  center_seg_guidance_weight: 1.0
+  center_seg_guidance_weight: 0.5
   center_seg_detach: true
   center_use_initial_virtual_pos: true
   debug_center_readout: false
+  use_center_offset: true
+  max_center_offset: 0.6
+  center_offset_init_zero: true
+  use_virtual_slot_embedding: true
+  max_virtual_slots: 64
   weight_share: false
 
   act:

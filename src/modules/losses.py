@@ -1,4 +1,5 @@
 import torch
+import torch.nn.functional as F
 from torch import Tensor
 
 
@@ -82,3 +83,87 @@ class ConfidenceLoss(torch.nn.Module):
         c[c <= self.gamma] = 1 - c[c <= self.gamma] / (self.gamma * 2)
         c[c > self.gamma] = self.c0
         return self.loss(confs, c)
+
+
+def center_diversity_loss(
+    pred_pos: Tensor,
+    confidence: Tensor,
+    global_batch: Tensor,
+    tau: float,
+    confidence_weighted: bool,
+    detach_confidence: bool,
+) -> Tensor:
+    total = pred_pos.new_tensor(0.0)
+    count = 0
+    tau = max(float(tau), 1e-8)
+
+    for batch_idx in global_batch.unique(sorted=True):
+        mask = global_batch == batch_idx
+        centers = pred_pos[mask]
+
+        if centers.shape[0] < 2:
+            continue
+
+        diff = centers[:, None, :] - centers[None, :, :]
+        dist2 = (diff * diff).sum(dim=-1)
+        upper = torch.triu(
+            torch.ones_like(dist2, dtype=torch.bool),
+            diagonal=1,
+        )
+        penalty = torch.exp(-dist2[upper] / tau)
+
+        if confidence_weighted:
+            conf_score = torch.sigmoid(confidence[mask].view(-1))
+            if detach_confidence:
+                conf_score = conf_score.detach()
+            pair_weight = conf_score[:, None] * conf_score[None, :]
+            penalty = penalty * pair_weight[upper]
+
+        total = total + penalty.mean()
+        count += 1
+
+    if count == 0:
+        return pred_pos.sum() * 0.0
+
+    return total / count
+
+
+def confidence_ranking_loss(
+    pred_pos: Tensor,
+    confidence: Tensor,
+    gt_centers: Tensor,
+    pred_global_batch: Tensor,
+    gt_global_batch: Tensor,
+    distance_margin: float,
+    confidence_margin: float,
+) -> Tensor:
+    total = pred_pos.new_tensor(0.0)
+    count = 0
+
+    for batch_idx in pred_global_batch.unique(sorted=True):
+        pred_mask = pred_global_batch == batch_idx
+        gt_mask = gt_global_batch == batch_idx
+
+        centers = pred_pos[pred_mask]
+        scores = confidence[pred_mask].view(-1)
+        gt = gt_centers[gt_mask]
+
+        if centers.shape[0] < 2 or gt.shape[0] == 0:
+            continue
+
+        with torch.no_grad():
+            dist = torch.cdist(centers.float(), gt.float()).min(dim=1).values
+
+        better = dist[:, None] + distance_margin < dist[None, :]
+        if not better.any():
+            continue
+
+        s_good = scores[:, None].expand_as(better)[better]
+        s_bad = scores[None, :].expand_as(better)[better]
+        total = total + F.softplus(s_bad - s_good + confidence_margin).mean()
+        count += 1
+
+    if count == 0:
+        return pred_pos.sum() * 0.0
+
+    return total / count

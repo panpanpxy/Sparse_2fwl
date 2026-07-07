@@ -1,0 +1,49 @@
+# @package _global_
+
+defaults:
+  - _self_
+  - data: default
+  - model: coarse_to_fine_fine
+  - trainer: default
+  - paths: default
+  - extras: default
+  - hydra: default
+  - experiment: eval_fine_stage_sparse_2fwl
+  - optional local: default
+
+task_name: eval_fine_stage
+tags: ["eval", "fine-stage", "stage2"]
+
+wandb_run_id: null
+wandb_project: vnegnn
+wandb_entity: null
+ckpt_last: false
+merge_wandb_model: true
+merge_wandb_data: true
+
+coarse_ckpt_path: ${paths.root_dir}/logs/train_coarse_stage/checkpoints/last.ckpt
+fine_ckpt_path: ${paths.root_dir}/logs/train_fine_stage/checkpoints/last.ckpt
+
+model:
+  coarse_ckpt_path: ${coarse_ckpt_path}
+
+data:
+  batch_size: ${eval.batch_size}
+  shuffle: false
+
+eval:
+  mode: pipeline
+  split: test
+  run_name: null
+  top_k: 8
+  crop_radius: 16.0
+  include_coarse_seg_prob: true
+  p_tf: 0.0
+  thresholds: [4.0, 8.0, 12.0]
+  topn_values: [1, 4, 8]
+  compute_topM: true
+  save_predictions: true
+  print_dataset_legacy_metrics: true
+  output_dir: ${paths.root_dir}/outputs/eval_fine_stage
+  strict_dca: true
+  batch_size: 1

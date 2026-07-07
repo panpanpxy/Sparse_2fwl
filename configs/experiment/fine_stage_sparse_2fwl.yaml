@@ -5,8 +5,8 @@ defaults:
   - override /model: coarse_to_fine_fine
 
 fine_stage:
-  top_k: 16
-  crop_radius: 20.0
+  top_k: 8
+  crop_radius: 16.0
   include_coarse_seg_prob: true
   stage: "stage2"
   p_tf_max: 0.75

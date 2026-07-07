@@ -8,7 +8,12 @@ from torch import Tensor, nn
 from torch_geometric.nn.pool import knn
 from torchmetrics import AUROC, Accuracy, JaccardIndex
 
-from src.modules.losses import ConfidenceLoss, DiceLoss
+from src.modules.losses import (
+    ConfidenceLoss,
+    DiceLoss,
+    center_diversity_loss,
+    confidence_ranking_loss,
+)
 from src.modules.metrics import DCA, DCC
 from src.utils.misc import calc_group_var, multi_predictions
 from src.wrappers.base import WrapperBase
@@ -25,6 +30,13 @@ class BindingSitesLoss(nn.Module):
         segmentation_loss_weight: float = 1.0,
         global_node_pos_loss_weight: float = 1.0,
         confidence_loss_weight: float = 1.0,
+        diversity_loss_weight: float = 0.0,
+        diversity_tau: float = 1.0,
+        diversity_confidence_weighted: bool = True,
+        diversity_detach_confidence: bool = True,
+        ranking_loss_weight: float = 0.0,
+        ranking_distance_margin: float = 0.2,
+        ranking_confidence_margin: float = 0.1,
     ):
         super().__init__()
         self.segmentation_loss = segmentation_loss
@@ -33,6 +45,13 @@ class BindingSitesLoss(nn.Module):
         self.segmentation_loss_weight = segmentation_loss_weight
         self.global_node_pos_loss_weight = global_node_pos_loss_weight
         self.confidence_loss_weight = confidence_loss_weight
+        self.diversity_loss_weight = diversity_loss_weight
+        self.diversity_tau = diversity_tau
+        self.diversity_confidence_weighted = diversity_confidence_weighted
+        self.diversity_detach_confidence = diversity_detach_confidence
+        self.ranking_loss_weight = ranking_loss_weight
+        self.ranking_distance_margin = ranking_distance_margin
+        self.ranking_confidence_margin = ranking_confidence_margin
 
     def forward(self, model, batch):
         pred_seg, pred_pos_global_node, _, preds_confidence = model(batch)
@@ -74,6 +93,30 @@ class BindingSitesLoss(nn.Module):
             dists_confidence,
             preds_confidence.squeeze(),
         )
+        if self.diversity_loss_weight == 0.0:
+            diversity_loss = x.sum() * 0.0
+        else:
+            diversity_loss = center_diversity_loss(
+                pred_pos=x,
+                confidence=preds_confidence,
+                global_batch=x_batch,
+                tau=self.diversity_tau,
+                confidence_weighted=self.diversity_confidence_weighted,
+                detach_confidence=self.diversity_detach_confidence,
+            )
+
+        if self.ranking_loss_weight == 0.0:
+            ranking_loss = x.sum() * 0.0
+        else:
+            ranking_loss = confidence_ranking_loss(
+                pred_pos=x,
+                confidence=preds_confidence,
+                gt_centers=y,
+                pred_global_batch=x_batch,
+                gt_global_batch=y_batch,
+                distance_margin=self.ranking_distance_margin,
+                confidence_margin=self.ranking_confidence_margin,
+            )
 
         loss_dict = {
             "dist": dists.mean(),
@@ -82,9 +125,13 @@ class BindingSitesLoss(nn.Module):
             "seg_loss": seg_loss,
             "confidence_loss": confidence_loss,
             "confidence_var": conf_var,
+            "diversity_loss": diversity_loss,
+            "ranking_loss": ranking_loss,
             "loss": global_node_pos_loss * self.global_node_pos_loss_weight
             + seg_loss * self.segmentation_loss_weight
-            + confidence_loss * self.confidence_loss_weight,
+            + confidence_loss * self.confidence_loss_weight
+            + diversity_loss * self.diversity_loss_weight
+            + ranking_loss * self.ranking_loss_weight,
         }
 
         return loss_dict, (pred_seg, pred_pos_global_node, preds_confidence)

@@ -1,0 +1,32 @@
+# @package _global_
+
+train_valid_split: scpdb
+
+data:
+  root: ${paths.data_dir}/data
+  graph_info:
+    max_neighbours: 24
+    number_of_global_nodes: 8
+    neigh_dist_cutoff: 12
+  random_rotations: false
+  sample_radius: false
+  global_node_subsample_size: 1.0
+
+model:
+  compile: false
+  threshold: 4
+  coarse_confidence_is_logits: null
+  fine_stage:
+    top_k: ${eval.top_k}
+    crop_radius: ${eval.crop_radius}
+    include_coarse_seg_prob: ${eval.include_coarse_seg_prob}
+    stage: stage2
+    p_tf_max: 0.0
+    p_tf_min: 0.0
+    teacher_noise_sigma: 0.0
+    freeze_coarse: true
+
+trainer:
+  accelerator: gpu
+  devices: 1
+  precision: 32

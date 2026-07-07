@@ -41,7 +41,11 @@ class GaussianRBF(nn.Module):
 
 
 class SparseTriangleLayer(nn.Module):
-    """Sparse 2-FWL pair/residue update followed by residue-to-virtual update."""
+    """Sparse 2-FWL pair/residue update followed by residue-to-virtual update.
+    message-passing block, each layer update pair features Hij, residue features hi and virtual node features vk
+
+
+    """
 
     def __init__(
         self,
@@ -55,7 +59,7 @@ class SparseTriangleLayer(nn.Module):
     ):
         super().__init__()
         h = hidden_features
-        triangle_input = 3 * h + 3 * pair_geometry_features + triangle_geometry_features
+        triangle_input = 3 * h + triangle_geometry_features
         attention_input = 3 * h + triangle_geometry_features
         self.triangle_message = _mlp(triangle_input, h, h, act, dropout)
         self.triangle_attention = _mlp(attention_input, h, 1, act, dropout)
@@ -91,18 +95,20 @@ class SparseTriangleLayer(nn.Module):
         if triangle_pair_ij.numel() > 0:
             attention_logits = []
             for triangle_slice in self._triangle_slices(triangle_pair_ij.numel()):
+                #builds the input for the attention score
                 attention_input = torch.cat(
                     [
-                        pair_features[triangle_pair_ik[triangle_slice]],
-                        pair_features[triangle_pair_kj[triangle_slice]],
-                        pair_features[triangle_pair_ij[triangle_slice]],
-                        triangle_geometry[triangle_slice],
+                        pair_features[triangle_pair_ik[triangle_slice]],#H_ik
+                        pair_features[triangle_pair_kj[triangle_slice]],#H_kj
+                        pair_features[triangle_pair_ij[triangle_slice]],#H_ij
+                        triangle_geometry[triangle_slice],#\tau_ijk
                     ],
                     dim=-1,
                 )
                 attention_logits.append(
                     self.triangle_attention(attention_input).squeeze(-1)
                 )
+            #get alpha_ijk
             triangle_alpha = softmax(
                 torch.cat(attention_logits),
                 triangle_pair_ij,
@@ -112,21 +118,21 @@ class SparseTriangleLayer(nn.Module):
             for triangle_slice in self._triangle_slices(triangle_pair_ij.numel()):
                 triangle_input = torch.cat(
                     [
-                        pair_features[triangle_pair_ik[triangle_slice]],
-                        pair_features[triangle_pair_kj[triangle_slice]],
-                        pair_features[triangle_pair_ij[triangle_slice]],
-                        pair_geometry[triangle_pair_ik[triangle_slice]],
-                        pair_geometry[triangle_pair_kj[triangle_slice]],
-                        pair_geometry[triangle_pair_ij[triangle_slice]],
-                        triangle_geometry[triangle_slice],
+                        pair_features[triangle_pair_ik[triangle_slice]],#H_ik
+                        pair_features[triangle_pair_kj[triangle_slice]],#H_kj
+                        pair_features[triangle_pair_ij[triangle_slice]],#H_ij
+                        triangle_geometry[triangle_slice],#\tau_ijk
                     ],
                     dim=-1,
                 )
+                #triangle_message =T_ijk=MLP([H_ik, H_kj, H_ij, tau_ijk])
                 triangle_messages = self.triangle_message(triangle_input)
+                #weighted_triangle_message: \alpha_ijk * T_ijk
                 weighted_triangle_messages = (
                     triangle_messages
                     * triangle_alpha[triangle_slice].unsqueeze(-1)
                 ).to(pair_messages.dtype)
+                #summation over k: M_ij = \sum_k \alpha_ijk * T_ijk
                 pair_messages = pair_messages.index_add(
                     0,
                     triangle_pair_ij[triangle_slice],
@@ -134,14 +140,17 @@ class SparseTriangleLayer(nn.Module):
                 )
         else:
             pair_messages = torch.zeros_like(pair_features)
-
+        #pair_features: H_ij, pair messages: M_ij, pair_geometry: \g_ij
         pair_delta = self.pair_update(
             torch.cat([pair_features, pair_messages, pair_geometry], dim=-1)
         )
+        #update H_ij >>=MLP(H_ij + \Delta H_ij)
         pair_features = self.pair_norm(pair_features + pair_delta)
+        #the updated pair states are pooled back to residue-level representations q_i
         pair_context = _index_mean(
             pair_features, pair_src, dim_size=residue_features.shape[0]
         )
+        #update h^{l+1}_i
         residue_features = self.residue_norm(
             residue_features
             + self.residue_update(torch.cat([residue_features, pair_context], dim=-1))
@@ -170,6 +179,7 @@ class SparseTriangleLayer(nn.Module):
         ).to(virtual_features.dtype)
         virtual_context = virtual_features.new_zeros(virtual_features.shape)
         virtual_context.index_add_(0, virtual_idx, weighted_virtual_messages)
+        #update v_k
         virtual_features = self.virtual_norm(
             virtual_features
             + self.virtual_update(
@@ -225,6 +235,11 @@ class Sparse2FWLVNEGNN(nn.Module):
         center_seg_detach: bool = True,
         center_use_initial_virtual_pos: bool = True,
         debug_center_readout: bool = False,
+        use_center_offset: bool = True,
+        max_center_offset: float = 0.6,
+        center_offset_init_zero: bool = True,
+        use_virtual_slot_embedding: bool = True,
+        max_virtual_slots: int = 64,
         weight_share: bool = False,
         max_triangles=None,
     ):
@@ -238,6 +253,11 @@ class Sparse2FWLVNEGNN(nn.Module):
         self.center_seg_detach = center_seg_detach
         self.center_use_initial_virtual_pos = center_use_initial_virtual_pos
         self.debug_center_readout = debug_center_readout
+        self.use_center_offset = use_center_offset
+        self.max_center_offset = max_center_offset
+        self.center_offset_init_zero = center_offset_init_zero
+        self.use_virtual_slot_embedding = use_virtual_slot_embedding
+        self.max_virtual_slots = max_virtual_slots
         self._debug_center_readout_printed = False
         if max_triangles is not None:
             k_t = max_triangles
@@ -250,8 +270,16 @@ class Sparse2FWLVNEGNN(nn.Module):
 
         self.residue_input = nn.Linear(input_features, hidden_features)
         self.virtual_input = nn.Linear(input_features, hidden_features)
+        if self.use_virtual_slot_embedding:
+            self.virtual_slot_embedding = nn.Embedding(
+                max_virtual_slots,
+                hidden_features,
+            )
+            nn.init.normal_(self.virtual_slot_embedding.weight, mean=0.0, std=0.02)
+        # Pair geometry is excluded from the initial pair embedding and retained
+        # as static invariant conditioning for pair updates.
         self.pair_input = _mlp(
-            2 * hidden_features + pair_geometry_features,
+            2 * hidden_features,
             hidden_features,
             hidden_features,
             act,
@@ -281,12 +309,22 @@ class Sparse2FWLVNEGNN(nn.Module):
         )
         self.segmentation_head = _mlp(hidden_features, hidden_features, 1, act, dropout)
         self.center_attention = _mlp(
-            3 * hidden_features + num_rbf,
+            2 * hidden_features + num_rbf,
             hidden_features,
             1,
             act,
             dropout,
         )
+        self.center_offset_head = _mlp(
+            2 * hidden_features + num_rbf,
+            hidden_features,
+            1,
+            act,
+            dropout,
+        )
+        if self.center_offset_init_zero:
+            nn.init.zeros_(self.center_offset_head[-1].weight)
+            nn.init.zeros_(self.center_offset_head[-1].bias)
         self.center_context_update = _mlp(
             2 * hidden_features,
             hidden_features,
@@ -296,10 +334,11 @@ class Sparse2FWLVNEGNN(nn.Module):
         )
         self.center_context_norm = nn.LayerNorm(hidden_features)
         self.confidence_head = _mlp(
-            2 * hidden_features, hidden_features, 1, act, dropout
+             hidden_features, hidden_features, 1, act, dropout
         )
 
     @staticmethod
+    #保证top-k sparse pair 只在同一个protein 内建立，不会跨batch 连接
     def _residue_graph_anchor(
         edge_index_residue_virtual: Tensor, num_nodes: int
     ) -> Tensor:
@@ -313,6 +352,50 @@ class Sparse2FWLVNEGNN(nn.Module):
         )
         return anchor
 
+    def _virtual_slot_ids(
+        self,
+        edge_index_residue_virtual: Tensor,
+        num_residues: int,
+        num_virtuals: int,
+    ) -> Tensor:
+        if num_virtuals == 0:
+            return torch.empty(
+                0, dtype=torch.long, device=edge_index_residue_virtual.device
+            )
+
+        residue_idx, virtual_idx = edge_index_residue_virtual
+        virtual_ids = torch.arange(
+            num_virtuals,
+            dtype=torch.long,
+            device=edge_index_residue_virtual.device,
+        )
+        if virtual_idx.numel() == 0:
+            return virtual_ids.clamp(max=self.max_virtual_slots - 1)
+
+        residue_anchor = self._residue_graph_anchor(
+            edge_index_residue_virtual,
+            num_residues,
+        )
+        sentinel = int(virtual_idx.max().item()) + 1
+        virtual_graph_anchor = torch.full(
+            (num_virtuals,),
+            sentinel,
+            dtype=torch.long,
+            device=virtual_idx.device,
+        )
+        virtual_graph_anchor.scatter_reduce_(
+            0,
+            virtual_idx,
+            residue_anchor[residue_idx],
+            reduce="amin",
+            include_self=True,
+        )
+        return (virtual_ids - virtual_graph_anchor).clamp(
+            min=0,
+            max=self.max_virtual_slots - 1,
+        )
+
+    #Build sparse pair set P (i connect spatial neighbors(dense graph construction cutoff)+reverse neighbor+self+k_p nearest neighbors)
     def _sparse_pair_set(
         self,
         edge_index_residue_residue: Tensor,
@@ -376,7 +459,7 @@ class Sparse2FWLVNEGNN(nn.Module):
             empty = torch.empty(0, dtype=torch.long, device=residue_pos.device)
             return empty, empty
         return torch.cat(src_parts), torch.cat(dst_parts)
-
+    #g_ij
     def _pair_geometry(
         self,
         pair_src: Tensor,
@@ -422,7 +505,6 @@ class Sparse2FWLVNEGNN(nn.Module):
             return empty, empty, empty
 
         # Topology construction is discrete, so we should not build autograd graph here.
-        # This matches your old implementation, which used detach().cpu().tolist().
         with torch.no_grad():
             pos = pos_residue.detach().float()
 
@@ -646,6 +728,17 @@ class Sparse2FWLVNEGNN(nn.Module):
         assert x_virtual.shape[0] == pos_virtual.shape[0]
         residue_features = self.residue_input(x_residue)
         virtual_features = self.virtual_input(x_virtual)
+        if self.use_virtual_slot_embedding:
+            slot_ids = self._virtual_slot_ids(
+                edge_index_residue_virtual=edge_index_residue_virtual,
+                num_residues=x_residue.shape[0],
+                num_virtuals=x_virtual.shape[0],
+            )
+            assert slot_ids.shape[0] == x_virtual.shape[0]
+            if slot_ids.numel() > 0:
+                assert slot_ids.min().item() >= 0
+                assert slot_ids.max().item() < self.max_virtual_slots
+            virtual_features = virtual_features + self.virtual_slot_embedding(slot_ids)
         initial_virtual_pos = pos_virtual
 
         residue_anchor = self._residue_graph_anchor(
@@ -657,20 +750,23 @@ class Sparse2FWLVNEGNN(nn.Module):
             pos_residue,
             num_nodes=x_residue.shape[0],
         )
+        #g_ij
         pair_geometry = self._pair_geometry(
             pair_src,
             pair_dst,
             pos_residue,
         )
+        #init H_ij
         pair_features = self.pair_input(
             torch.cat(
-                [residue_features[pair_src], residue_features[pair_dst], pair_geometry],
+                [residue_features[pair_src], residue_features[pair_dst]],
                 dim=-1,
             )
         )
         triangle_pair_ik, triangle_pair_kj, triangle_pair_ij = self._triangle_index(
             pair_src, pair_dst, pos_residue, residue_anchor
         )
+        #\tau_ijk
         triangle_geometry = self._triangle_geometry(
             pair_src,
             pair_dst,
@@ -679,7 +775,7 @@ class Sparse2FWLVNEGNN(nn.Module):
             triangle_pair_ij,
             pos_residue,
         )
-
+        #Run num_layers sparse triangle layers.
         for layer_idx in range(self.num_layers):
             layer = self.shared_layer if self.weight_share else self.layers[layer_idx]
             residue_features, pair_features, virtual_features, pos_virtual = layer(
@@ -710,16 +806,16 @@ class Sparse2FWLVNEGNN(nn.Module):
         )
         relative = pos_residue[residue_idx] - anchor_pos[virtual_idx]
         distance = relative.norm(dim=-1)
-        center_input = torch.cat(
+        distance_rbf = self.rbf(distance)
+        center_attention_input = torch.cat(
             [
                 virtual_features[virtual_idx],
                 residue_features[residue_idx],
-                pair_context[residue_idx],
-                self.rbf(distance),
+                distance_rbf,
             ],
             dim=-1,
         )
-        center_logits = self.center_attention(center_input).squeeze(-1)
+        center_logits = self.center_attention(center_attention_input).squeeze(-1)
 
         seg_prob = torch.sigmoid(segmentation_logits).squeeze(-1)
         seg_prob_for_center = seg_prob.detach() if self.center_seg_detach else seg_prob
@@ -732,14 +828,42 @@ class Sparse2FWLVNEGNN(nn.Module):
             num_nodes=virtual_features.shape[0],
         )
 
-        pred_pos_virtual = pos_virtual.new_zeros(pos_virtual.shape)
-        pred_pos_virtual.index_add_(
+        center_base = pos_virtual.new_zeros(pos_virtual.shape)
+        center_base.index_add_(
             0,
             virtual_idx,
             (pos_residue[residue_idx] * center_alpha.unsqueeze(-1)).to(
-                pred_pos_virtual.dtype
+                center_base.dtype
             ),
         )
+        if self.use_center_offset:
+            center_offset_input = torch.cat(
+                [
+                    virtual_features[virtual_idx],
+                    residue_features[residue_idx],
+                    distance_rbf,
+                ],
+                dim=-1,
+            )
+            offset_scalar = torch.tanh(self.center_offset_head(center_offset_input))
+            relative_to_center = pos_residue[residue_idx] - center_base[virtual_idx]
+            center_offset = center_base.new_zeros(center_base.shape)
+            center_offset.index_add_(
+                0,
+                virtual_idx,
+                (
+                    relative_to_center
+                    * center_alpha.unsqueeze(-1)
+                    * offset_scalar
+                ).to(center_offset.dtype),
+            )
+            offset_norm = center_offset.norm(dim=-1, keepdim=True).clamp_min(1e-8)
+            center_offset = center_offset * (
+                self.max_center_offset / offset_norm
+            ).clamp(max=1.0)
+            pred_pos_virtual = center_base + center_offset
+        else:
+            pred_pos_virtual = center_base
 
         center_context = virtual_features.new_zeros(virtual_features.shape)
         center_context.index_add_(
@@ -755,8 +879,7 @@ class Sparse2FWLVNEGNN(nn.Module):
                 torch.cat([virtual_features, center_context], dim=-1)
             )
         )
-        confidence = self.confidence_head(
-            torch.cat([virtual_features_for_conf, center_context], dim=-1)
+        confidence = self.confidence_head(virtual_features_for_conf
         )
 
         if self.debug_center_readout and not self._debug_center_readout_printed:

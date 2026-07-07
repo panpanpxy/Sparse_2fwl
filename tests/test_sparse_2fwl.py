@@ -183,6 +183,48 @@ def test_triangle_index_excludes_degenerate_intermediates():
     assert torch.all(k != j)
 
 
+def test_virtual_slot_ids_are_local_per_protein_graph():
+    model = Sparse2FWLVNEGNN(
+        input_features=8,
+        hidden_features=16,
+        num_layers=1,
+        act=nn.SiLU,
+        k_p=1,
+        k_t=1,
+        num_rbf=4,
+        max_virtual_slots=8,
+    )
+    residue_virtual_edges = torch.tensor(
+        [
+            [0, 1, 0, 1, 2, 3, 2, 3],
+            [0, 0, 1, 1, 2, 2, 3, 3],
+        ]
+    )
+
+    slot_ids = model._virtual_slot_ids(
+        edge_index_residue_virtual=residue_virtual_edges,
+        num_residues=4,
+        num_virtuals=4,
+    )
+
+    torch.testing.assert_close(slot_ids, torch.tensor([0, 1, 0, 1]))
+
+
+def test_virtual_slot_embedding_can_be_disabled():
+    model = Sparse2FWLVNEGNN(
+        input_features=8,
+        hidden_features=16,
+        num_layers=1,
+        act=nn.SiLU,
+        k_p=1,
+        k_t=1,
+        num_rbf=4,
+        use_virtual_slot_embedding=False,
+    )
+
+    assert not hasattr(model, "virtual_slot_embedding")
+
+
 def test_mixed_precision_forward_and_backward():
     if not torch.cuda.is_available():
         return
