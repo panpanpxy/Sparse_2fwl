@@ -1,254 +1,469 @@
+# Sparse 2-FWL README
 
-# VN-EGNN: E(3)-Equivariant Graph Neural Networks with Virtual Nodes Enhance Protein Binding Site Identification
+This document is the working README for the Sparse 2-FWL and coarse-to-fine
+binding-site experiments in this repository. It covers data preprocessing,
+single-stage Sparse 2-FWL training, coarse EGNN training, fine Sparse 2-FWL
+training, and the matching evaluation commands.
 
-[![](https://img.shields.io/badge/dataset-zenodo-orange?style=plastic&logo=zenodo)](https://zenodo.org/records/17365855)
-
-
-
-# Overview
-
-Implementation of the VN-EGNN, state-of-the-art method for protein binding site identfication, by Florian Sestak, Lisa Schneckenreiter, Johannes Brandstetter, Sepp Hochreiter, Andreas Mayr, Günter Klambauer. This repository contains all code, instructions and model weights necessary to run the method or to retrain a model. If you have any question, feel free to open an issue or reach out to: <sestak@ml.jku.at>.
-
-![](visualizations/overview.jpg)
-
-# Installation
-
-## Requirements
-- Python 3.9+
-- PyTorch 2.1+ (2.7+ recommended)
-- CUDA 11.8+ or 12.x (for GPU support)
-- PyTorch Geometric 2.4+
-
-## Quick Setup
-
-### 1. Clone the repository:
-```bash
-git clone https://github.com/ml-jku/vnegnn
-cd vnegnn
-```
-
-### 2. Create and activate conda environment:
-```bash
-conda env create -f environment.yaml
-conda activate vnegnn
-```
-
-### 3. Install PyTorch with CUDA support:
-
-Choose the appropriate command based on your CUDA version. Visit [PyTorch Get Started](https://pytorch.org/get-started/locally/) for other configurations.
-
-For CUDA 12.x:
-```bash
-pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu121
-```
-
-### 4. Install PyTorch Geometric and CUDA-dependent extensions:
-
-The `torch-scatter`, `torch-sparse`, and `torch-cluster` packages are CUDA-version specific and must match your PyTorch and CUDA versions.
-
-First, check your PyTorch and CUDA versions:
-```bash
-python -c "import torch; print(f'PyTorch: {torch.__version__}, CUDA: {torch.version.cuda}')"
-```
-
-Then install PyTorch Geometric and extensions. Replace `${TORCH}` with your PyTorch version (e.g., `2.1.0`, `2.7.0`) and `${CUDA}` with your CUDA version (e.g., `cu121`, `cu118`, `cpu`):
+The commands assume they are run from the repository root.
 
 ```bash
-pip install torch-geometric
-pip install torch-scatter torch-sparse torch-cluster -f https://data.pyg.org/whl/torch-${TORCH}+${CUDA}.html
+cd /path/to/vnegnn
+export PROJECT_ROOT="$PWD"
+export DATA_ROOT="$PROJECT_ROOT/data/data"
+export WANDB_PROJECT="${WANDB_PROJECT:-vnegnn}"
+export WANDB_ENTITY="<your-wandb-entity>"
 ```
 
-**Examples:**
+If your datasets are stored somewhere else, replace `DATA_ROOT` in the commands
+below. The code expects a dataset layout like:
 
+```text
+data/data/
+  sc-pdb/
+    raw/<complex_id>/protein.pdb
+    raw/<complex_id>/ligand.*
+    splits/train_ids_scpdb
+    splits/valid_ids_scpdb
+  coach420/
+    raw/<complex_id>/...
+    splits/test_ids_coach420
+  holo4k/
+    raw/<complex_id>/...
+    splits/test_ids_holo4k
+  pdbbind2020/
+    raw/<complex_id>/...
+    splits/test_ids_pdbbind2020
+```
 
-For PyTorch 2.7.0 with CUDA 12.8:
+## What The Models Are
+
+Sparse 2-FWL (`configs/model/sparse_2fwl.yaml`) is a single-stage, protein-only
+pocket predictor. It builds a sparse pair set from residue-radius edges and
+distance top-k pairs, applies triangle updates on sparse higher-order states,
+pools back to residue states, and predicts virtual pocket centers with
+segmentation-guided equivariant readout.
+
+Coarse EGNN (`configs/model/coarse_egnn.yaml`) predicts whole-protein candidate
+centers. `coarse_egnn_cluster` is the current proposal-oriented variant: it
+predicts residue probabilities and turns them into center proposals through
+clustering / non-maximum suppression.
+
+Fine Sparse 2-FWL (`configs/model/coarse_to_fine_fine.yaml`) freezes or loads a
+coarse proposal model, crops local residue neighborhoods around top coarse
+proposals, and refines each proposal with a local Sparse 2-FWL refiner.
+
+Stage 3 (`configs/model/coarse_to_fine_stage3.yaml`) jointly fine-tunes the
+coarse-to-fine stack with adapters and ranking loss. It is included here as an
+optional training command because it exists in the current project state; the
+dedicated evaluation entry point is still the stage-2 fine-stage evaluator.
+
+## Data Preprocessing
+
+The preprocessing script loops over every dataset under `DATA_ROOT`, finds
+`raw/` folders, and writes:
+
+- `embeddings.npz`: ESM2 residue embeddings.
+- `binding.npz`: residue-level labels, binding-site centers, ligand coordinates,
+  residue depths, residue ids, and chain ids.
+
 ```bash
-pip install torch-geometric
-pip install torch-scatter torch-sparse torch-cluster -f https://data.pyg.org/whl/torch-2.7.0+cu128.html
+export DATA_ROOT="$PROJECT_ROOT/data/data"
+export PYTHON=python
+export ESM_DEVICE=cuda      # use cpu if no GPU is available
+export ESM_BATCH_SIZE=1
+export N_JOBS=8
+
+bash scripts/process_data.sh
 ```
 
-> **Note:** See the [PyTorch Geometric Installation Guide](https://pytorch-geometric.readthedocs.io/en/latest/install/installation.html) for the full list of available wheel versions.
-
-### Verify Installation
+Equivalent per-dataset commands:
 
 ```bash
-python -c "import torch; import torch_geometric; print(f'PyTorch: {torch.__version__}'); print(f'PyG: {torch_geometric.__version__}'); print(f'CUDA available: {torch.cuda.is_available()}')"
+python scripts/generate_esm_embeddings.py \
+  -p "$DATA_ROOT/sc-pdb/raw" \
+  -j 1 \
+  -b 1 \
+  -d cuda \
+  -o npz
+
+python scripts/extract_binding_info.py \
+  -p "$DATA_ROOT/sc-pdb/raw" \
+  -j 8 \
+  -t 4.0 \
+  -b processes
 ```
 
-### Setup environment variables
+Repeat the two per-dataset commands for `coach420`, `holo4k`, and `pdbbind2020`
+if you do not want to use `scripts/process_data.sh`.
 
-Setup the environment variables for logging in ``.env``, a template can be found here ``.env.template``.
+PyTorch Geometric graph caches are built lazily on the first train/eval run and
+saved under each dataset's `processed/` directory. If you changed graph settings
+or switched between Fibonacci-global and residue-only variants and want a clean
+rebuild, add:
 
 ```bash
-source .env
+data.force_reload=true
 ```
 
-# Data
-The datasets are processed and be downloaded from [this](https://zenodo.org/records/17365855) link. Place the datasets in the folder ``data/data``.
-Run the following commands, to setup files used for training:
+## Training
+
+All training commands save checkpoints under:
+
+```text
+logs/train/runs/<date_time>/checkpoints/
+```
+
+Use `last.ckpt` for the most recent epoch, or the saved `epoch_*.ckpt` selected
+by the model checkpoint callback.
+
+### 1. Train Single-Stage Sparse 2-FWL
+
+scPDB training split:
+
 ```bash
-./process_data.sh
+python src/train.py \
+  experiment=sparse_2fwl \
+  data.root="$DATA_ROOT" \
+  train_valid_split=scpdb
 ```
-To rerun the Equipocket baseline you need to specify MSMS path, for surface genration.
+
+PDBBind2020 training split:
+
 ```bash
-./process_data_equipocket.sh
+python src/train.py \
+  experiment=sparse_2fwl_pdbbind2020 \
+  data.root="$DATA_ROOT"
 ```
 
-The splits for each experiments are provided in the uploaded dataset, e.g. COACH420 (``data/data/coach420/splits``).
+Useful memory overrides:
 
-# Experiments
-Experiment are logged via Weights and Biases, use the [RUN_ID] to evalute the model. To reproduce the results in our publication, run the following commands for the individuall experiments. The evaluation metrics are loggend in wandb and can then be exported as csv for further processing.
-If you run an experiment, our script saves the graph as dataset, as described in [Pytorch Geometric](https://pytorch-geometric.readthedocs.io/en/latest/notes/create_dataset.html).
-
-
-## VN-EGNN
-```
-# Train
-python src/train.py experiment=vnegnn
-
-# Eval
-python src/eval.py wandb_run_id=[RUN_ID]
+```bash
+python src/train.py \
+  experiment=sparse_2fwl \
+  data.root="$DATA_ROOT" \
+  data.batch_size=1 \
+  trainer.accumulate_grad_batches=4 \
+  trainer.precision=16-mixed
 ```
 
-## VN-EGNN (Train PDBBind2020)
-```
-# Train
-python src/train.py experiment=vnegnn_pdbbind2020
+### 2. Train Coarse EGNN
 
-# Eval
-python src/eval.py wandb_run_id=[RUN_ID]
-```
+Recommended proposal model (`coarse_egnn_cluster`):
 
-## VN-EGNN (Train GRASP benchmark)
-We also compared VN-EGNN on a different scPDB dataset split proposed by [GrASP](https://pubs.acs.org/doi/10.1021/acs.jcim.3c01698). The datasets for this, can be found in their provided repository. (To rerun their experiments, place their datasets under ``data/grasp`` and run the data processing pipline desribed above on this folder.)
-```
-# Train
-python src/train.py experiment=vnegnn_pdbbind2020
-
-# Eval
-python src/eval.py wandb_run_id=[RUN_ID]
+```bash
+python src/train.py \
+  experiment=coarse_egnn_cluster \
+  data.root="$DATA_ROOT"
 ```
 
-## Baseline Equipocket
-```
-# Train
-python src/train.py experiment=equipocket
+Candidate-regression coarse model (`coarse_egnn`):
 
-# Eval
-python src/eval.py wandb_run_id=[RUN_ID]
-```
-
-# Project structure
-## Configruation
-Configuration is managed with Hydra configs, structured as follows.
-
-```
-📁 configs
-├── 📁 callbacks                # Callbacks (e.g. checkpointing, ...)
-├── 📁 data                     # Dataset configs
-├── 📁 debug                    # Debug configs
-├── 📁 experiment               # Contains all experiments reported in the publication.
-├── 📁 extras                   # Extra configurations.
-├── 📁 hydra                    # Hydra configurations.
-├── 📁 local                    # Local setup files.
-├── 📁 logger                   # Logger setup (wandb logger was used for all experiments)
-├── 📁 model                    # Model configurations
-├── 📁 paths                    # Paths setup.
-├── 📁 trainer                  # Lighting trainer configuration
-├── 📄 eval.yaml                # Train config.
-└── 📄 train.yaml               # Eval config.
+```bash
+python src/train.py \
+  experiment=coarse_egnn \
+  data.root="$DATA_ROOT"
 ```
 
-## Source code
-The following shows the structure of the source code. The training pipeline is setup with [Pytorch Lightning](https://lightning.ai/docs/pytorch/stable/).
+After training, set a checkpoint variable for later stages:
 
-```
-📁 src
-├── 📁 datasets                    # Dataset implementations
-│   ├── 📄 binding_dataset.py      # Binding site dataset class
-│   ├── 📄 equipocket_dataset.py   # Equipocket dataset class
-│   └── 📄 utils.py                # Dataset utilities
-├── 📁 models                      # Model architectures
-│   ├── 📁 equipocket              # Equipocket baseline models
-│   │   ├── 📄 baseline_models.py  # Baseline model implementations
-│   │   ├── 📄 egnn_clean.py       # Clean EGNN implementation
-│   │   ├── 📄 equipocket.py       # Equipocket model
-│   │   └── 📄 surface_egnn.py     # Surface-based EGNN
-│   └── 📁 vnegnn                  # VN-EGNN models
-│       ├── 📄 aggregation.py      # Aggregation layers
-│       ├── 📄 utils.py            # Model utilities
-│       └── 📄 vnegnn.py           # VN-EGNN implementation
-├── 📁 modules                     # Training components
-│   ├── 📄 callbacks.py            # Custom Lightning callbacks
-│   ├── 📄 cluster.py              # Clustering utilities
-│   ├── 📄 ema.py                  # Exponential moving average
-│   ├── 📄 losses.py               # Loss functions
-│   ├── 📄 metrics.py              # Evaluation metrics
-│   └── 📄 schedulers.py           # Learning rate schedulers
-├── 📁 utils                       # Utility functions
-│   ├── 📄 constants.py            # Constants and definitions
-│   ├── 📄 graph.py                # Graph processing utilities
-│   ├── 📄 instantiators.py        # Hydra instantiation helpers
-│   ├── 📄 logging_utils.py        # Logging utilities
-│   ├── 📄 misc.py                 # Miscellaneous utilities
-│   ├── 📄 protein.py              # Protein processing
-│   ├── 📄 pylogger.py             # Python logger
-│   ├── 📄 rich_utils.py           # Rich text formatting
-│   ├── 📄 tensor_utils.py         # Tensor manipulation
-│   ├── 📄 torch_utils.py          # PyTorch utilities
-│   └── 📄 utils.py                # General utilities
-├── 📁 wrappers                    # Lightning module wrappers
-│   ├── 📄 base.py                 # Base wrapper class
-│   ├── 📄 bindingsites.py         # VNEGNN wrapper
-│   └── 📄 equipocket.py           # Equipocket wrapper
-├── 📄 train.py                    # Training script
-└── 📄 eval.py                     # Evaluation script
+```bash
+export COARSE_CKPT="$PROJECT_ROOT/logs/train/runs/<coarse_run>/checkpoints/last.ckpt"
 ```
 
+### 3. Train Fine Sparse 2-FWL
 
+Fine-stage training requires a trained coarse checkpoint. Pass it explicitly;
+otherwise the placeholder `/path/to/coarse.ckpt` in the config will fail.
 
-
-
-## Citation
-
-```
-@misc{sestak2024vnegnn,
-    title={VN-EGNN: E(3)-Equivariant Graph Neural Networks with Virtual Nodes Enhance Protein Binding Site Identification},
-    author={Florian Sestak and Lisa Schneckenreiter and Johannes Brandstetter and Sepp Hochreiter and Andreas Mayr and Günter Klambauer},
-    year={2024},
-    eprint={2404.07194},
-    archivePrefix={arXiv},
-    primaryClass={cs.LG}
-}
+```bash
+python src/train.py \
+  experiment=fine_stage_sparse_2fwl \
+  data.root="$DATA_ROOT" \
+  model.coarse_ckpt_path="$COARSE_CKPT"
 ```
 
-## License
+Useful fine-stage overrides:
 
-MIT
+```bash
+python src/train.py \
+  experiment=fine_stage_sparse_2fwl \
+  data.root="$DATA_ROOT" \
+  model.coarse_ckpt_path="$COARSE_CKPT" \
+  fine_stage.top_k=8 \
+  fine_stage.crop_radius=16.0 \
+  fine_stage.freeze_coarse=true \
+  trainer.precision=16-mixed \
+  trainer.accumulate_grad_batches=4
+```
 
-## Acknowledgements
+After training, set:
 
-The ELLIS Unit Linz, the LIT AI Lab, the Institute for Ma-
-chine Learning, are supported by the Federal State Upper
-Austria. We thank the projects AI-MOTION (LIT-2018-
-6-YOU-212), DeepFlood (LIT-2019-8-YOU-213), Medi-
-cal Cognitive Computing Center (MC3), INCONTROL-
-RL (FFG-881064), PRIMAL (FFG-873979), S3AI (FFG-
-872172), DL for GranularFlow (FFG-871302), EPILEP-
-SIA (FFG-892171), AIRI FG 9-N (FWF-36284, FWF-
-36235), AI4GreenHeatingGrids(FFG- 899943), INTE-
-GRATE (FFG-892418), ELISE (H2020-ICT-2019-3 ID:
-951847), Stars4Waters (HORIZON-CL6-2021-CLIMATE-
-01-01). We thank Audi.JKU Deep Learning Center,
-TGW LOGISTICS GROUP GMBH, Silicon Austria Labs
-(SAL), FILL Gesellschaft mbH, Anyline GmbH, Google,
-ZF Friedrichshafen AG, Robert Bosch GmbH, UCB Bio-
-pharma SRL, Merck Healthcare KGaA, Verbund AG, GLS
-(Univ. Waterloo) Software Competence Center Hagen-
-berg GmbH, TÜV Austria, Frauscher Sensonic, TRUMPF
-and the NVIDIA Corporation. We acknowledge EuroHPC
-Joint Undertaking for awarding us access to Karolina at
-IT4Innovations, Czech Republic; MeluXina at LuxProvide,
-Luxembourg; LUMI at CSC, Finland.
+```bash
+export FINE_CKPT="$PROJECT_ROOT/logs/train/runs/<fine_run>/checkpoints/last.ckpt"
+```
 
-![](visualizations/1odi_3lpk.png)
+### 4. Optional: Train Stage-3 Coarse-To-Fine
+
+Stage 3 initializes from both stage-1 coarse and stage-2 fine checkpoints.
+
+```bash
+python src/train.py \
+  experiment=stage3_coarse_to_fine_sparse_2fwl \
+  data.root="$DATA_ROOT" \
+  model.coarse_ckpt_path="$COARSE_CKPT" \
+  model.fine_ckpt_path="$FINE_CKPT"
+```
+
+Optional debugging override:
+
+```bash
+python src/train.py \
+  experiment=stage3_coarse_to_fine_sparse_2fwl \
+  data.root="$DATA_ROOT" \
+  model.coarse_ckpt_path="$COARSE_CKPT" \
+  model.fine_ckpt_path="$FINE_CKPT" \
+  stage3.debug_gradient_flow=true
+```
+
+## Evaluation
+
+### Evaluate Single-Stage Sparse 2-FWL
+
+`src/eval.py` restores the model and data config from a W&B run id, then finds
+the checkpoint from that run's checkpoint directory.
+
+```bash
+python src/eval.py \
+  wandb_run_id="<SPARSE_RUN_ID>" \
+  wandb_project="$WANDB_PROJECT" \
+  wandb_entity="$WANDB_ENTITY" \
+  ckpt_last=false
+```
+
+Use the last checkpoint instead of the best non-last checkpoint:
+
+```bash
+python src/eval.py \
+  wandb_run_id="<SPARSE_RUN_ID>" \
+  wandb_project="$WANDB_PROJECT" \
+  wandb_entity="$WANDB_ENTITY" \
+  ckpt_last=true
+```
+
+Outputs:
+
+- `predictions_<dataset>.csv` in the Hydra evaluation run directory.
+- DCA/DCC metrics logged to W&B.
+
+### Evaluate Coarse EGNN
+
+Local checkpoint evaluation for the recommended clustered proposal model:
+
+```bash
+python src/eval_coarse_stage.py \
+  model=coarse_egnn_cluster \
+  data.root="$DATA_ROOT" \
+  ckpt_path="$COARSE_CKPT" \
+  eval.run_name="coarse_egnn_cluster"
+```
+
+Local checkpoint evaluation for the candidate-regression coarse model:
+
+```bash
+python src/eval_coarse_stage.py \
+  model=coarse_egnn \
+  data.root="$DATA_ROOT" \
+  ckpt_path="$COARSE_CKPT" \
+  eval.run_name="coarse_egnn"
+```
+
+W&B run-id evaluation:
+
+```bash
+python src/eval_coarse_stage.py \
+  wandb_run_id="<COARSE_RUN_ID>" \
+  wandb_project="$WANDB_PROJECT" \
+  wandb_entity="$WANDB_ENTITY" \
+  ckpt_last=false \
+  data.root="$DATA_ROOT"
+```
+
+Outputs are written to:
+
+```text
+outputs/eval_coarse_stage/<run_name>/metrics.json
+outputs/eval_coarse_stage/<run_name>/crop_recall_summary.csv
+```
+
+Important coarse metrics:
+
+- `crop_recall_top{4,8,16}_{4,8,12,16,20}A`
+- `proposal_top16_16A_recall`
+- `topM_dcc_4A`
+- `topM_dca_4A`
+
+### Evaluate Fine Sparse 2-FWL Pipeline
+
+Pipeline mode uses coarse proposals and evaluates the refined fine predictions.
+
+```bash
+python src/eval_fine_stage.py \
+  data.root="$DATA_ROOT" \
+  coarse_ckpt_path="$COARSE_CKPT" \
+  fine_ckpt_path="$FINE_CKPT" \
+  eval.mode=pipeline \
+  eval.run_name="fine_stage_sparse_2fwl"
+```
+Coarse-only mode evaluates the coarse proposals through the same metric code:
+
+```bash
+python src/eval_fine_stage.py \
+  data.root="$DATA_ROOT" \
+  coarse_ckpt_path="$COARSE_CKPT" \
+  fine_ckpt_path="$FINE_CKPT" \
+  eval.mode=coarse_only \
+  eval.run_name="coarse_only"
+```
+
+Oracle crop mode uses ground-truth centers to build crops. This is useful for
+debugging whether the fine model can refine a crop when proposal quality is not
+the bottleneck.
+
+```bash
+python src/eval_fine_stage.py \
+  data.root="$DATA_ROOT" \
+  coarse_ckpt_path="$COARSE_CKPT" \
+  fine_ckpt_path="$FINE_CKPT" \
+  eval.mode=oracle_gt_crop \
+  eval.run_name="oracle_gt_crop"
+```
+
+W&B run-id evaluation for the fine run:
+
+```bash
+python src/eval_fine_stage.py \
+  wandb_run_id="<FINE_RUN_ID>" \
+  wandb_project="$WANDB_PROJECT" \
+  wandb_entity="$WANDB_ENTITY" \
+  coarse_ckpt_path="$COARSE_CKPT" \
+  data.root="$DATA_ROOT" \
+  eval.mode=pipeline
+```
+
+Outputs are written to:
+
+```text
+outputs/eval_fine_stage/<run_name>/metrics.json
+outputs/eval_fine_stage/<run_name>/per_protein_predictions.csv
+outputs/eval_fine_stage/<run_name>/per_site_results.csv
+```
+
+Important fine-stage metrics:
+
+- `test/dcc_top8_4A`, `test/dcc_top8_8A`, `test/dcc_top8_12A`
+- `test/dca_top8_4A`, `test/dca_top8_8A`, `test/dca_top8_12A`
+- `test/dcc_topM_4A`
+- `test/dca_topM_4A`
+- `test/crop_positive_residue_coverage`
+- `eval/refine_delta_mean`
+- `eval/confidence_var`
+
+### Evaluate Stage 3
+
+Stage 3 training is available through
+`experiment=stage3_coarse_to_fine_sparse_2fwl`. The current dedicated fine-stage
+evaluation script loads a `FineStageSparse2FWLWrapper` checkpoint, so use it for
+stage-2 fine checkpoints. If you need stage-3 checkpoint evaluation, add a
+stage-3-aware eval loader or evaluate through a W&B/restored config path after
+verifying that the loader instantiates `Stage3CoarseToFineSparse2FWLWrapper`.
+
+## Diagnostics
+
+Sparse pair topology diagnostic:
+
+```bash
+python scripts/diagnose_sparse_pair_topology.py \
+  --experiment sparse_2fwl \
+  --data-root "$DATA_ROOT" \
+  --train-valid-split scpdb \
+  --splits valid coach420 holo4k pdbbind2020 \
+  --output-csv outputs/sparse_pair_topology.csv
+```
+
+Useful overrides:
+
+```bash
+python scripts/diagnose_sparse_pair_topology.py \
+  --experiment sparse_2fwl \
+  --data-root "$DATA_ROOT" \
+  --k-p 32 \
+  --graph-cutoff 12 \
+  --limit 100 \
+  --output-csv outputs/sparse_pair_topology_debug.csv
+```
+
+## Common Hydra Overrides
+
+Run offline without W&B network logging:
+
+```bash
+logger.wandb.offline=true
+```
+
+Reduce dataloader pressure:
+
+```bash
+data.num_workers=0 data.persistent_workers=false data.prefetch_factor=2
+```
+
+Force CPU for a quick config smoke test:
+
+```bash
+trainer.accelerator=cpu trainer.devices=1 trainer.precision=32 data.num_workers=0
+```
+
+Rebuild processed graph caches:
+
+```bash
+data.force_reload=true
+```
+
+Resume training from a checkpoint:
+
+```bash
+ckpt_path="/absolute/path/to/last.ckpt"
+```
+
+## Recommended End-To-End Flow
+
+```bash
+# 1. Preprocess raw complexes.
+bash scripts/process_data.sh
+
+# 2. Train a coarse proposal model.
+python src/train.py experiment=coarse_egnn_cluster data.root="$DATA_ROOT"
+export COARSE_CKPT="$PROJECT_ROOT/logs/train/runs/<coarse_run>/checkpoints/last.ckpt"
+
+# 3. Evaluate coarse proposal coverage.
+python src/eval_coarse_stage.py \
+  model=coarse_egnn_cluster \
+  data.root="$DATA_ROOT" \
+  ckpt_path="$COARSE_CKPT" \
+  eval.run_name="coarse_egnn_cluster"
+
+# 4. Train fine Sparse 2-FWL with the coarse checkpoint.
+python src/train.py \
+  experiment=fine_stage_sparse_2fwl \
+  data.root="$DATA_ROOT" \
+  model.coarse_ckpt_path="$COARSE_CKPT"
+export FINE_CKPT="$PROJECT_ROOT/logs/train/runs/<fine_run>/checkpoints/last.ckpt"
+
+# 5. Evaluate the full coarse-to-fine pipeline.
+python src/eval_fine_stage.py \
+  data.root="$DATA_ROOT" \
+  coarse_ckpt_path="$COARSE_CKPT" \
+  fine_ckpt_path="$FINE_CKPT" \
+  eval.mode=pipeline \
+  eval.run_name="fine_stage_sparse_2fwl"
+```
