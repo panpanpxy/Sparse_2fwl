@@ -28,27 +28,32 @@ fine_stage:
   freeze_coarse: true
 
 backbone:
-  _target_: src.models.sparse_2fwl.Sparse2FWLVNEGNN
-  input_features: 1302
-  hidden_features: 128
-  num_layers: 2
-  dropout: 0.1
-  num_rbf: 16
-  distance_cutoff: 12.0
-  triangle_cutoff: 1.0
-  k_p: 32
-  k_t: 8
-  triangle_chunk_size: 8192
-  triangle_index_chunk_size: 512
-  center_seg_guidance_weight: 1.0
-  center_seg_detach: true
-  center_use_initial_virtual_pos: true
-  debug_center_readout: false
-  weight_share: false
-
-  act:
-    _target_: torch.nn.SiLU
-    _partial_: true
+  _target_: src.models.coarse_to_fine.coarse_to_fine.CoarseToFineSparse2FWL
+  top_k: ${model.fine_stage.top_k}
+  crop_radius: ${model.fine_stage.crop_radius}
+  virtual_nodes_per_crop: 1
+  backbone:
+    _target_: src.models.coarse_to_fine.fine_sparse_2fwl.FineSparse2FWLRefiner
+    input_features: 1302
+    hidden_features: 128
+    num_layers: 2
+    dropout: 0.1
+    num_rbf: 16
+    distance_cutoff: 12.0
+    triangle_cutoff: 1.0
+    k_p: 32
+    k_t: 8
+    triangle_chunk_size: 8192
+    triangle_index_chunk_size: 512
+    center_readout_type: proposal_residual
+    center_seg_guidance_weight: 0.5
+    center_seg_detach: true
+    max_refinement_distance_angstrom: 8.0
+    debug_center_readout: false
+    weight_share: false
+    act:
+      _target_: torch.nn.SiLU
+      _partial_: true
 
 optimizer:
   _target_: torch.optim.AdamW

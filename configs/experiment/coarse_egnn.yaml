@@ -2,6 +2,7 @@
 
 defaults:
   - default
+  - override /data: coarse_stage
   - override /model: coarse_egnn
 
 train_valid_split: scpdb

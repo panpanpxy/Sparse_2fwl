@@ -194,6 +194,146 @@ class CenterDetectionConfusion(Metric):
         )
 
 
+class ProposalCoverageRecall(Metric):
+    """Recall of GT centers covered by at least one top-K proposal.
+
+    Each GT center is checked independently. A proposal may therefore cover
+    multiple GT centers; no one-to-one matching or false-positive count is
+    used for this crop-coverage metric.
+    """
+
+    full_state_update = False
+
+    def __init__(self, threshold: float, top_n: int):
+        super().__init__()
+
+        if threshold <= 0:
+            raise ValueError(f"threshold must be positive, got {threshold}")
+        if top_n <= 0:
+            raise ValueError(f"top_n must be positive, got {top_n}")
+
+        self.threshold = float(threshold)
+        self.top_n = int(top_n)
+
+        self.add_state(
+            "covered_gt",
+            default=torch.tensor(0, dtype=torch.long),
+            dist_reduce_fx="sum",
+        )
+        self.add_state(
+            "missed_gt",
+            default=torch.tensor(0, dtype=torch.long),
+            dist_reduce_fx="sum",
+        )
+        self.add_state(
+            "total_gt",
+            default=torch.tensor(0, dtype=torch.long),
+            dist_reduce_fx="sum",
+        )
+
+    def update(
+        self,
+        pred_centers: Tensor,
+        pred_confidence: Tensor,
+        gt_centers: Tensor,
+        gt_batch: Tensor,
+        pred_mask: Tensor | None = None,
+    ) -> None:
+        pred_centers = pred_centers.detach()
+        pred_confidence = pred_confidence.detach()
+        gt_centers = gt_centers.detach()
+        gt_batch = gt_batch.detach().view(-1)
+
+        if pred_centers.ndim != 3 or pred_centers.size(-1) != 3:
+            raise ValueError(
+                "pred_centers must have shape [B, K, 3], "
+                f"got {tuple(pred_centers.shape)}"
+            )
+
+        if pred_confidence.ndim == 3:
+            if pred_confidence.size(-1) != 1:
+                raise ValueError(
+                    "pred_confidence must have shape [B, K] or [B, K, 1], "
+                    f"got {tuple(pred_confidence.shape)}"
+                )
+            pred_confidence = pred_confidence.squeeze(-1)
+
+        batch_size, num_candidates, _ = pred_centers.shape
+        expected_shape = (batch_size, num_candidates)
+        if pred_confidence.shape != expected_shape:
+            raise ValueError(
+                "pred_confidence shape does not match pred_centers: "
+                f"got {tuple(pred_confidence.shape)}, expected {expected_shape}"
+            )
+        if gt_centers.ndim != 2 or gt_centers.size(-1) != 3:
+            raise ValueError(
+                "gt_centers must have shape [M, 3], "
+                f"got {tuple(gt_centers.shape)}"
+            )
+        if gt_batch.numel() != gt_centers.size(0):
+            raise ValueError("gt_batch and gt_centers must have the same length")
+
+        if pred_mask is not None:
+            pred_mask = pred_mask.detach().bool()
+            if pred_mask.shape != expected_shape:
+                raise ValueError(
+                    f"pred_mask must have shape {expected_shape}, "
+                    f"got {tuple(pred_mask.shape)}"
+                )
+
+        batch_covered = pred_centers.new_zeros((), dtype=torch.long)
+        batch_missed = pred_centers.new_zeros((), dtype=torch.long)
+        batch_total = pred_centers.new_zeros((), dtype=torch.long)
+
+        for batch_idx in range(batch_size):
+            gt_b = gt_centers[gt_batch == batch_idx]
+            num_gt = gt_b.size(0)
+            if num_gt == 0:
+                continue
+
+            batch_total += num_gt
+            valid = (
+                pred_mask[batch_idx]
+                if pred_mask is not None
+                else torch.ones(
+                    num_candidates,
+                    dtype=torch.bool,
+                    device=pred_centers.device,
+                )
+            )
+            pred_b = pred_centers[batch_idx][valid]
+            conf_b = pred_confidence[batch_idx][valid]
+
+            if pred_b.size(0) == 0:
+                batch_missed += num_gt
+                continue
+
+            keep = min(self.top_n, pred_b.size(0))
+            order = torch.argsort(conf_b, descending=True)[:keep]
+            top_centers = pred_b[order]
+
+            distances = torch.cdist(
+                gt_b.to(dtype=top_centers.dtype),
+                top_centers,
+                p=2,
+            )
+            covered = distances.min(dim=1).values <= self.threshold
+            batch_covered += covered.sum()
+            batch_missed += (~covered).sum()
+
+        self.covered_gt += batch_covered
+        self.missed_gt += batch_missed
+        self.total_gt += batch_total
+
+    def compute(self) -> dict[str, Tensor]:
+        return {
+            "covered_gt": self.covered_gt,
+            "missed_gt": self.missed_gt,
+            "total_gt": self.total_gt,
+            "recall": _safe_div(self.covered_gt, self.total_gt),
+        }
+
+
 def save_confusion_json(
     path: str | Path,
     residue_result: dict[str, Tensor],

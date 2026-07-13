@@ -4,6 +4,7 @@
 
 defaults:
   - default
+  - override /data: coarse_stage
   - override /model: coarse_egnn_cluster
   - _self_
 

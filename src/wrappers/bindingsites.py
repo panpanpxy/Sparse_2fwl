@@ -195,6 +195,8 @@ class BindingSitesWrapper(WrapperBase):
             edge_index_atom_atom,
             edge_index_atom_global_node,
             edge_index_global_node_atom,
+            residue_batch=batch["atom"].batch,
+            virtual_batch=batch["global_node"].batch,
         )
 
         pos_global_node = pos_global_node * self.hparams.scaling_factor

@@ -129,6 +129,92 @@ class GraphInfo:
     neigh_dist_cutoff: float
 
 
+@dataclass(frozen=True)
+class ResidueGraphInfo:
+    """Configuration for a whole-protein residue-only radius graph."""
+
+    max_neighbours: int
+    neigh_dist_cutoff: float
+
+
+def _create_residue_fields(
+    protein_name: str,
+    coords: npt.NDArray,
+    ligand_coords: npt.NDArray,
+    ligand_ids: npt.NDArray,
+    res_names: npt.NDArray,
+    binding_sites: npt.NDArray,
+    binding_residues: npt.NDArray,
+    res_depths: npt.NDArray,
+    esm_features: npt.NDArray,
+    max_neighbours: int,
+    neigh_dist_cutoff: float,
+) -> HeteroData:
+    """Build fields shared by residue-only and Fibonacci graph variants."""
+    coords_tensor = torch.from_numpy(coords)
+    data = HeteroData()
+    data["atom"].pos = coords_tensor
+    data["atom"].x = cat_features(res_to_one_hot(res_names), esm_features)
+    data["atom"].y = torch.from_numpy(binding_residues).float()
+    data["atom"].bindingsite_center = torch.from_numpy(binding_sites)
+    data["atom"].res_depths = torch.from_numpy(res_depths[..., None])
+    data["atom"].original_residue_index = torch.arange(len(coords))
+    data["atom"].original_residue_id = torch.arange(len(coords))
+    data["atom", "to", "atom"].edge_index = radius_graph(
+        coords_tensor,
+        r=neigh_dist_cutoff,
+        max_num_neighbors=max_neighbours,
+    )
+    data["ligand"].ligand_coords = torch.from_numpy(ligand_coords)
+    data["ligand"].ligand_ids = torch.from_numpy(ligand_ids)
+
+    centroid = coords.mean(axis=0)
+    radius = np.max(np.linalg.norm(coords - centroid, axis=1))
+    data.centroid = torch.from_numpy(centroid)
+    data.radius = torch.from_numpy(np.array(radius))[None]
+    data.protein_name = protein_name
+    data.resnames = res_names
+
+    tensors_to_check = {
+        "atom.x": data["atom"].x,
+        "atom.pos": data["atom"].pos,
+        "atom.y": data["atom"].y,
+        "atom.res_depths": data["atom"].res_depths,
+    }
+    invalid = [name for name, tensor in tensors_to_check.items() if not torch.isfinite(tensor).all()]
+    if invalid:
+        raise ValueError(f"Invalid values in graph {protein_name}: {', '.join(invalid)}")
+    return data
+
+
+def create_residue_only_graph(
+    protein_name: str,
+    coords: npt.NDArray,
+    ligand_coords: npt.NDArray,
+    ligand_ids: npt.NDArray,
+    res_names: npt.NDArray,
+    binding_sites: npt.NDArray,
+    binding_residues: npt.NDArray,
+    res_depths: npt.NDArray,
+    esm_features: npt.NDArray,
+    graph_info: ResidueGraphInfo,
+) -> HeteroData:
+    """Create a whole-protein graph with residue nodes and no virtual store."""
+    return _create_residue_fields(
+        protein_name,
+        coords,
+        ligand_coords,
+        ligand_ids,
+        res_names,
+        binding_sites,
+        binding_residues,
+        res_depths,
+        esm_features,
+        graph_info.max_neighbours,
+        graph_info.neigh_dist_cutoff,
+    )
+
+
 def create_hetero_graph(
     protein_name: str,
     coords: npt.NDArray,
@@ -155,27 +241,22 @@ def create_hetero_graph(
         res_depths: Residue depths
         esm_features: ESM features
     """
-    edge_index = radius_graph(
-        torch.from_numpy(coords),
-        r=graph_info.neigh_dist_cutoff,
-        max_num_neighbors=graph_info.max_neighbours,
+    if esm_features is None:
+        raise NotImplementedError("Only ESM features are supported at the moment.")
+    data = _create_residue_fields(
+        protein_name,
+        coords,
+        ligand_coords,
+        ligand_ids,
+        res_names,
+        binding_sites,
+        binding_residues,
+        res_depths,
+        esm_features,
+        graph_info.max_neighbours,
+        graph_info.neigh_dist_cutoff,
     )
-
-    data = HeteroData()
-    data["atom"].pos = torch.from_numpy(coords)
-    data["atom"].x = res_to_one_hot(res_names)
-
-    data["atom"].res_depths = torch.from_numpy(res_depths[..., None])
-
-    if binding_sites is not None:
-        data["atom"].y = torch.from_numpy(binding_residues).float()
-        data["atom"].bindingsite_center = torch.from_numpy(binding_sites)
-        data["ligand"].ligand_coords = torch.from_numpy(ligand_coords)
-        data["ligand"].ligand_ids = torch.from_numpy(ligand_ids)
-
-    if esm_features is not None:
-        data["atom"].x = cat_features(data["atom"].x, esm_features)
-        data["global_node"].x = torch.from_numpy(
+    data["global_node"].x = torch.from_numpy(
             np.array(
                 [
                     esm_features.mean(axis=0)
@@ -183,19 +264,12 @@ def create_hetero_graph(
                 ]
             )
         )
-    else:
-        raise NotImplementedError("Only ESM features are supported at the moment.")
 
     data["atom"].x, data["global_node"].x = pad_to_equal_dim(
         data["atom"].x, data["global_node"].x
     )
 
     # Save center and radius to sample global node positions during training.
-    centroid = coords.mean(axis=0)
-    radius = np.max(np.linalg.norm(coords - centroid, axis=1))
-    data.centroid = torch.from_numpy(centroid)
-    data.radius = torch.from_numpy(np.array(radius))[None]
-
     # Sample global node positions, actual positions will be randomly
     # sampled during training.
     global_node_starting_positions = sample_fibonacci_grid(
@@ -205,8 +279,6 @@ def create_hetero_graph(
     )
 
     data["global_node"].pos = global_node_starting_positions
-    data["atom", "to", "atom"].edge_index = edge_index
-
     src_atom = list(
         itertools.chain.from_iterable(
             [
@@ -251,8 +323,6 @@ def create_hetero_graph(
             f"Invalid values in graph {protein_name}: {', '.join(invalid_tensors)}"
         )
 
-    data.protein_name = protein_name
-    data.resnames = res_names
     return data
 
 

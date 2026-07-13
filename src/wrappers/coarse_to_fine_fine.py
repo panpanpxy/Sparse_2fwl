@@ -271,10 +271,12 @@ class FineStageSparse2FWLWrapper(WrapperBase):
         batch: Any,
         training: bool,
     ) -> tuple[dict[str, Tensor], dict[str, Tensor]]:
+        if "global_node" in batch.node_types:
+            raise ValueError("FineStageSparse2FWLWrapper requires residue-only input.")
         coarse_out = self._run_coarse_model(batch)
         coarse = self._flatten_coarse_outputs(coarse_out)
 
-        top_k = int(self._fine_stage_value("top_k", 16))
+        top_k = int(self._fine_stage_value("top_k", 8))
         topk = select_topk_coarse_candidates(
             coarse_centers=coarse["centers"],
             coarse_confidence=coarse["confidence"],
@@ -300,27 +302,30 @@ class FineStageSparse2FWLWrapper(WrapperBase):
             training=training and p_tf > 0.0,
         )
 
-        fine_batch = build_fine_stage_batch(
-            batch=batch,
-            z0=sample["z0"],
-            candidate_batch=topk["batch"],
-            coarse_confidence=topk["confidence"],
-            coarse_seg_logits=coarse["seg_logits"],
-            crop_radius=float(self._fine_stage_value("crop_radius", 20.0)),
-            include_coarse_seg_prob=bool(
-                self._fine_stage_value("include_coarse_seg_prob", True)
-            ),
+        residue_x = batch.x_dict["atom"]
+        if bool(self._fine_stage_value("include_coarse_seg_prob", True)):
+            residue_x = torch.cat(
+                [residue_x, torch.sigmoid(coarse["seg_logits"].view(-1, 1))], dim=-1
+            )
+        original_residue_index = getattr(
+            batch["atom"], "original_residue_id", None
         )
-
-        seg_logits_f, pred_centers_f, virtual_features_f, conf_logits_f = self.backbone(
-            x_residue=fine_batch["x_residue"],
-            pos_residue=fine_batch["pos_residue"],
-            x_virtual=fine_batch["x_virtual"],
-            pos_virtual=fine_batch["pos_virtual"],
-            edge_index_residue_residue=fine_batch["edge_index_residue_residue"],
-            edge_index_residue_virtual=fine_batch["edge_index_residue_virtual"],
-            edge_index_virtual_residue=fine_batch["edge_index_virtual_residue"],
+        fine_batch = self.backbone(
+            residue_x=residue_x,
+            residue_pos=batch.pos_dict["atom"],
+            residue_batch=batch["atom"].batch,
+            residue_edge_index=batch.edge_index_dict[("atom", "to", "atom")],
+            init_centers=sample["z0"],
+            init_center_batch=topk["batch"],
+            init_center_scores=topk["confidence"],
+            original_residue_index=original_residue_index,
         )
+        fine_batch["gt_centers"] = batch["atom"].bindingsite_center
+        fine_batch["gt_center_batch"] = batch["atom"]["bindingsite_center_batch"]
+        seg_logits_f = fine_batch["segmentation_logits"]
+        pred_centers_f = fine_batch["pred_centers"]
+        virtual_features_f = fine_batch["virtual_features"]
+        conf_logits_f = fine_batch["confidence_logits"]
         if pred_centers_f.shape != fine_batch["pos_virtual"].shape:
             raise RuntimeError(
                 "Fine predicted centers must match pos_virtual shape: "
@@ -365,6 +370,17 @@ class FineStageSparse2FWLWrapper(WrapperBase):
             gt_centers=fine_batch["gt_centers"],
             gt_batch=fine_batch["gt_center_batch"],
         )
+        delta_norm = fine_batch["refinement_delta"].norm(dim=-1)
+        raw_delta_norm = fine_batch["raw_refinement_delta"].norm(dim=-1)
+        gate = fine_batch["residual_gate"].view(-1)
+        attention = fine_batch["center_attention"].view(-1)
+        virtual_idx = fine_batch["edge_index_residue_virtual"][1]
+        attention_entropy = attention.new_zeros(pred_centers_f.size(0))
+        attention_entropy.index_add_(
+            0,
+            virtual_idx,
+            -attention * torch.log(attention.clamp_min(1e-8)),
+        )
 
         loss_dict = {
             "loss": loss,
@@ -375,6 +391,15 @@ class FineStageSparse2FWLWrapper(WrapperBase):
             "teacher_ratio_actual": sample["use_teacher"].float().mean(),
             "coarse_top16_mean_conf": torch.sigmoid(topk["confidence"]).mean(),
             "fine_pred_to_gt_min_dist_mean": fine_min_dist,
+            "fine/refinement_delta_norm_mean": delta_norm.mean(),
+            "fine/refinement_delta_norm_max": delta_norm.max(),
+            "fine/raw_refinement_delta_norm_mean": raw_delta_norm.mean(),
+            "fine/refinement_clip_ratio": fine_batch[
+                "refinement_clip_mask"
+            ].float().mean(),
+            "fine/residual_gate_abs_mean": gate.abs().mean(),
+            "fine/residual_gate_std": gate.std(unbiased=False),
+            "fine/center_attention_entropy": attention_entropy.mean(),
         }
         outputs = {
             "seg_logits_f": seg_logits_f,

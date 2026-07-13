@@ -1,0 +1,88 @@
+_target_: src.wrappers.coarse_to_fine_stage3.Stage3CoarseToFineSparse2FWLWrapper
+_recursive_: false
+
+compile: false
+threshold: 4
+monitor: val/dcc_ranked
+interval: epoch
+frequency: ${trainer.check_val_every_n_epoch}
+
+coarse_ckpt_path: /path/to/stage1_coarse.ckpt
+fine_ckpt_path: /path/to/stage2_fine.ckpt
+coarse_wrapper_target: null
+fine_wrapper_target: src.wrappers.coarse_to_fine_fine.FineStageSparse2FWLWrapper
+coarse_confidence_is_logits: null
+
+stage3:
+  top_k: 8
+  crop_radius: 16.0
+  p_tf: 0.0
+  include_coarse_seg_prob: true
+  include_coarse_residue_features: true
+  include_coarse_candidate_features: true
+  learn_candidate_encoder: true
+  raw_input_features: 1301
+  coarse_residue_feature_dim: 128
+  coarse_feature_dim: 128
+  candidate_encoder_hidden_dim: 128
+  candidate_encoder_dropout: 0.1
+
+  rank_target_mode: exp
+  rank_tau: 4.0
+  rank_threshold: 4.0
+  gamma: 4.0
+  c0: 0.001
+
+  lambda_seg_c: 1.0
+  lambda_dist_c: 1.0
+  lambda_conf_c: 1.0
+  lambda_seg_f: 1.0
+  lambda_dist_f: 1.0
+  lambda_conf_f: 1.0
+  lambda_rank: 0.1
+
+  freeze_coarse_encoder: false
+  freeze_coarse_seg_head: false
+  freeze_fine_backbone: false
+
+  coarse_lr: 0.00001
+  fine_lr: 0.0001
+  adapter_lr: 0.0001
+  debug_gradient_flow: false
+  load_fine_backbone: true
+
+backbone:
+  _target_: src.models.coarse_to_fine.fine_sparse_2fwl.FineSparse2FWLRefiner
+  input_features: 1302
+  hidden_features: 128
+  num_layers: 5
+  dropout: 0.1
+  num_rbf: 16
+  distance_cutoff: 12.0
+  triangle_cutoff: 1.0
+  k_p: 32
+  k_t: 8
+  triangle_chunk_size: 8192
+  triangle_index_chunk_size: 512
+  center_readout_type: proposal_residual
+  center_seg_guidance_weight: 0.5
+  center_seg_detach: true
+  max_refinement_distance_angstrom: 8.0
+  debug_center_readout: false
+  weight_share: false
+
+  act:
+    _target_: torch.nn.SiLU
+    _partial_: true
+
+optimizer:
+  _target_: torch.optim.AdamW
+  _partial_: true
+  lr: 0.0001
+  weight_decay: 0.00001
+
+coarse_lr: ${.stage3.coarse_lr}
+fine_lr: ${.stage3.fine_lr}
+adapter_lr: ${.stage3.adapter_lr}
+
+ema: null

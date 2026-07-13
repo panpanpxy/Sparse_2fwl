@@ -16,7 +16,14 @@ from tqdm.auto import tqdm
 
 from src.utils.graph import sample_fibonacci_grid, sample_uniform_in_sphere
 
-from .utils import GraphInfo, create_hetero_graph, load_if_exists, to_serializable
+from .utils import (
+    GraphInfo,
+    ResidueGraphInfo,
+    create_hetero_graph,
+    create_residue_only_graph,
+    load_if_exists,
+    to_serializable,
+)
 
 log = logging.getLogger(__name__)
 
@@ -29,6 +36,8 @@ TEST_DATALOADER_INDICES = {
 
 
 class BindingDataset(InMemoryDataset):
+    graph_variant = "fibonacci_global"
+
     def __init__(
         self,
         root: Path,
@@ -54,6 +63,7 @@ class BindingDataset(InMemoryDataset):
 
         super().__init__(root, force_reload=force_reload)
         self.data, self.slices = torch.load(self.processed_paths[0], weights_only=False)
+        self._validate_processed_graph(self.get(0))
 
     @property
     def raw_file_names(self):
@@ -69,10 +79,21 @@ class BindingDataset(InMemoryDataset):
 
         graph_info_ha = sha256(graph_info_ha.encode()).hexdigest()
         protein_ha = sha256(protein_ha.encode()).hexdigest()
-        full_hash = sha256((graph_info_ha + protein_ha).encode()).hexdigest()[:8]
+        full_hash = sha256(
+            (self.graph_variant + graph_info_ha + protein_ha).encode()
+        ).hexdigest()[:8]
 
-        name = f"{full_hash}_{self.label}.pt"
+        name = f"{full_hash}_{self.graph_variant}_{self.label}.pt"
         return [name]
+
+    def _create_graph(self, **kwargs):
+        return create_hetero_graph(**kwargs)
+
+    def _validate_processed_graph(self, graph: Data) -> None:
+        if "global_node" not in graph.node_types:
+            raise RuntimeError(
+                "Fibonacci BindingDataset loaded a processed graph without global nodes."
+            )
 
     def process(self):
         def process_protein(path: Path):
@@ -88,7 +109,7 @@ class BindingDataset(InMemoryDataset):
                 res_depths = binding_info["res_depths"]
                 res_depths = self.sanitize_res_depths(res_depths, path.stem)
 
-                return create_hetero_graph(
+                return self._create_graph(
                     protein_name=path.stem,
                     coords=coords,
                     ligand_coords=ligand_coords,
@@ -236,7 +257,73 @@ class BindingDataset(InMemoryDataset):
         return new_edge_index[0], new_edge_index[1]
 
 
+class _ResidueOnlyBindingDataset(BindingDataset):
+    """Shared implementation for online coarse/fine whole-protein inputs."""
+
+    def __init__(
+        self,
+        root: Path,
+        protein_names: list[str],
+        graph_info: ResidueGraphInfo,
+        label: str = "train",
+        n_jobs: int = cpu_count() - 1,
+        force_reload: bool = False,
+    ):
+        super().__init__(
+            root=root,
+            protein_names=protein_names,
+            graph_info=graph_info,
+            label=label,
+            n_jobs=n_jobs,
+            random_rotations=False,
+            force_reload=force_reload,
+        )
+
+    def _create_graph(self, **kwargs):
+        return create_residue_only_graph(**kwargs)
+
+    def _validate_processed_graph(self, graph: Data) -> None:
+        if "global_node" in graph.node_types:
+            raise RuntimeError(
+                f"{self.graph_variant} loaded a stale graph containing global_node."
+            )
+        forbidden_edges = {
+            ("atom", "to", "global_node"),
+            ("global_node", "to", "atom"),
+        }
+        if forbidden_edges.intersection(graph.edge_types):
+            raise RuntimeError(
+                f"{self.graph_variant} loaded stale residue-virtual edges."
+            )
+
+    def get(self, idx: int) -> Data:
+        graph = InMemoryDataset.get(self, idx)
+        self._validate_processed_graph(graph)
+        graph["atom"].x = graph["atom"].x.float()
+        graph["atom"].y = graph["atom"].y.float()
+        graph["atom"].pos = graph["atom"].pos.float()
+        graph["atom"].bindingsite_center = graph["atom"].bindingsite_center.float()
+        graph["atom"].res_depths = graph["atom"].res_depths.float()
+        graph["ligand"].ligand_coords = graph["ligand"].ligand_coords.float()
+        graph["ligand"].ligand_ids = graph["ligand"].ligand_ids.float()
+        return graph
+
+
+class CoarseBindingDataset(_ResidueOnlyBindingDataset):
+    """Whole-protein residue-only inputs for coarse proposal prediction."""
+
+    graph_variant = "coarse_residue_only"
+
+
+class FineBindingDataset(_ResidueOnlyBindingDataset):
+    """Whole-protein residue-only inputs for online proposal-conditioned crops."""
+
+    graph_variant = "fine_residue_only"
+
+
 class BindingDataModule(pl.LightningDataModule):
+
+    dataset_class = BindingDataset
 
     def __init__(
         self,
@@ -309,26 +396,34 @@ class BindingDataModule(pl.LightningDataModule):
                 raise ValueError(f"Invalid mode: {mode}")
 
         return DataLoader(
-            BindingDataset(
+            self._make_dataset(
                 root=dataset_path,
                 label=mode,
                 protein_names=complex_names,
-                graph_info=self.graph_info,
-                global_node_subsample_size=(
-                    self.global_node_subsample_size if mode == "train" else 1.0
-                ),
-                random_rotations=self.random_rotations,
-                sampling_strategy=self.sampling_strategy,
-                sample_radius=self.sample_radius if mode == "train" else False,
-                n_jobs=self.n_jobs,
-                force_reload=self.force_reload,
             ),
             batch_size=self.batch_size,
             shuffle=self.shuffle if mode == "train" else False,
             num_workers=self.num_workers,
             pin_memory=self.pin_memory,
-            prefetch_factor=self.prefetch_factor,
+            prefetch_factor=self.prefetch_factor if self.num_workers > 0 else None,
+            persistent_workers=self.persistent_workers and self.num_workers > 0,
             follow_batch=self.follow_batch,
+        )
+
+    def _make_dataset(self, root: Path, label: str, protein_names: list[str]):
+        return self.dataset_class(
+            root=root,
+            label=label,
+            protein_names=protein_names,
+            graph_info=self.graph_info,
+            global_node_subsample_size=(
+                self.global_node_subsample_size if label == "train" else 1.0
+            ),
+            random_rotations=self.random_rotations,
+            sampling_strategy=self.sampling_strategy,
+            sample_radius=self.sample_radius if label == "train" else False,
+            n_jobs=self.n_jobs,
+            force_reload=self.force_reload,
         )
 
     def train_dataloader(self):
@@ -362,6 +457,74 @@ class BindingEpDataModule(BindingDataModule):
             self._create_dataloader("holo4k"),
             self._create_dataloader("pdbbind2020"),
         ]
+
+
+class _ResidueOnlyBindingDataModule(BindingDataModule):
+    """DataModule base that never forwards Fibonacci sampling options."""
+
+    def __init__(
+        self,
+        root: str,
+        graph_info: ResidueGraphInfo,
+        train_valid_split: str | float = 0,
+        n_jobs: int = cpu_count() - 1,
+        batch_size: int = 64,
+        shuffle: bool = True,
+        num_workers: int = 0,
+        persistent_workers: bool = True,
+        pin_memory: bool = True,
+        prefetch_factor: int = 10,
+        force_reload: bool = False,
+        follow_batch: list[str] = [
+            "ligand",
+            "ligand_coords",
+            "bindingsite_center",
+            "ligand_ids",
+        ],
+    ):
+        super().__init__(
+            root=root,
+            graph_info=graph_info,
+            train_valid_split=train_valid_split,
+            n_jobs=n_jobs,
+            batch_size=batch_size,
+            shuffle=shuffle,
+            num_workers=num_workers,
+            persistent_workers=persistent_workers,
+            pin_memory=pin_memory,
+            prefetch_factor=prefetch_factor,
+            force_reload=force_reload,
+            follow_batch=follow_batch,
+        )
+
+    def _make_dataset(self, root: Path, label: str, protein_names: list[str]):
+        return self.dataset_class(
+            root=root,
+            label=label,
+            protein_names=protein_names,
+            graph_info=self.graph_info,
+            n_jobs=self.n_jobs,
+            force_reload=self.force_reload,
+        )
+
+    @property
+    def test_dataloader_indices(self) -> dict[str, int]:
+        return {"coach420": 0, "holo4k": 1, "pdbbind2020": 2}
+
+    def test_dataloader(self):
+        return [
+            self._create_dataloader("coach420"),
+            self._create_dataloader("holo4k"),
+            self._create_dataloader("pdbbind2020"),
+        ]
+
+
+class CoarseBindingDataModule(_ResidueOnlyBindingDataModule):
+    dataset_class = CoarseBindingDataset
+
+
+class FineBindingDataModule(_ResidueOnlyBindingDataModule):
+    dataset_class = FineBindingDataset
 
 
 class BindingPDBTrainDataModule(BindingDataModule):
@@ -409,7 +572,7 @@ class BindingPDBTrainDataModule(BindingDataModule):
             shuffle=self.shuffle if mode == "train" else False,
             num_workers=self.num_workers,
             pin_memory=self.pin_memory,
-            prefetch_factor=self.prefetch_factor,
+            prefetch_factor=self.prefetch_factor if self.num_workers > 0 else None,
             follow_batch=self.follow_batch,
         )
 

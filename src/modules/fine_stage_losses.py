@@ -168,3 +168,133 @@ def pred_to_gt_min_dist_mean(
     if not min_dists:
         return pred_centers.sum() * 0.0
     return torch.cat(min_dists, dim=0).mean()
+
+
+def pred_to_gt_min_distance_per_prediction(
+    pred_centers: Tensor,
+    pred_batch: Tensor,
+    gt_centers: Tensor,
+    gt_batch: Tensor,
+) -> Tensor:
+    """Nearest GT-center distance for each predicted center."""
+    pred_batch = pred_batch.view(-1).long()
+    gt_batch = gt_batch.view(-1).long()
+    min_dists = pred_centers.new_empty(pred_centers.size(0))
+
+    for protein_idx in pred_batch.unique(sorted=True):
+        pred_idx = torch.where(pred_batch == protein_idx)[0]
+        gt_idx = torch.where(gt_batch == protein_idx)[0]
+        if gt_idx.numel() == 0:
+            raise RuntimeError(
+                "Prediction-to-GT distance has no GT centers for protein batch "
+                f"index {int(protein_idx.item())}."
+            )
+        dists = torch.cdist(pred_centers[pred_idx], gt_centers[gt_idx])
+        min_dists[pred_idx] = dists.min(dim=1).values
+    return min_dists
+
+
+def coarse_stage_loss_from_outputs(
+    seg_logits: Tensor,
+    coarse_centers: Tensor,
+    coarse_conf_logits: Tensor,
+    coarse_batch: Tensor,
+    batch,
+    gamma: float = 4.0,
+    c0: float = 0.001,
+    huber_delta: float = 1.0,
+) -> dict[str, Tensor]:
+    """Stage-1-style coarse losses computed from already-produced outputs."""
+    seg_logits = seg_logits.view(-1)
+    coarse_centers = coarse_centers.view(-1, 3)
+    coarse_conf_logits = coarse_conf_logits.view(-1)
+    coarse_batch = coarse_batch.view(-1).long()
+
+    y = batch["atom"].y.float().view(-1)
+    seg_loss = dice_bce_loss_from_logits(
+        logits=seg_logits,
+        prob=torch.sigmoid(seg_logits),
+        target=y,
+    )
+
+    gt_centers = batch["atom"].bindingsite_center
+    gt_batch = batch["atom"]["bindingsite_center_batch"].view(-1).long()
+
+    center_losses = []
+    pred_min_dists = coarse_centers.new_empty(coarse_centers.size(0))
+    pred_min_dists_filled = torch.zeros(
+        coarse_centers.size(0),
+        device=coarse_centers.device,
+        dtype=torch.bool,
+    )
+
+    for protein_idx in gt_batch.unique(sorted=True):
+        pred_idx = torch.where(coarse_batch == protein_idx)[0]
+        gt_idx = torch.where(gt_batch == protein_idx)[0]
+        if pred_idx.numel() == 0:
+            raise RuntimeError(
+                "Coarse center-distance loss has no predictions for protein batch "
+                f"index {int(protein_idx.item())}."
+            )
+        dists = torch.cdist(gt_centers[gt_idx], coarse_centers[pred_idx])
+        nearest_pred_local = dists.argmin(dim=1)
+        matched_pred = coarse_centers[pred_idx][nearest_pred_local]
+        center_losses.append(
+            _huber_on_distance(
+                torch.norm(matched_pred - gt_centers[gt_idx], dim=-1),
+                delta=huber_delta,
+            )
+        )
+        pred_min_dists[pred_idx] = dists.min(dim=0).values
+        pred_min_dists_filled[pred_idx] = True
+
+    if center_losses:
+        dist_loss = torch.cat(center_losses, dim=0).mean()
+    else:
+        dist_loss = coarse_centers.sum() * 0.0
+
+    if not torch.all(pred_min_dists_filled):
+        pred_min_dists[~pred_min_dists_filled] = float(gamma) + 1.0
+    conf_target = torch.where(
+        pred_min_dists.detach() <= gamma,
+        1.0 - pred_min_dists.detach() / (2.0 * gamma),
+        torch.full_like(pred_min_dists, float(c0)),
+    )
+    conf_loss = F.mse_loss(torch.sigmoid(coarse_conf_logits), conf_target)
+
+    return {
+        "seg_loss_c": seg_loss,
+        "dist_loss_c": dist_loss,
+        "conf_loss_c": conf_loss,
+        "coarse_pred_to_gt_min_dist_mean": pred_min_dists.detach().mean(),
+        "coarse_conf_target_mean": conf_target.detach().mean(),
+    }
+
+
+def fine_to_coarse_ranking_loss(
+    refined_centers: Tensor,
+    selected_coarse_conf_logits: Tensor,
+    pred_batch: Tensor,
+    gt_centers: Tensor,
+    gt_batch: Tensor,
+    tau: float = 4.0,
+    mode: str = "exp",
+    threshold: float = 4.0,
+) -> tuple[Tensor, Tensor, Tensor]:
+    """Calibrate selected coarse confidence against detached fine-stage quality."""
+    fine_dist = pred_to_gt_min_distance_per_prediction(
+        pred_centers=refined_centers,
+        pred_batch=pred_batch,
+        gt_centers=gt_centers,
+        gt_batch=gt_batch,
+    )
+    if mode == "exp":
+        target = torch.exp(-fine_dist / max(float(tau), 1e-8))
+    elif mode == "binary":
+        target = (fine_dist < float(threshold)).to(refined_centers.dtype)
+    else:
+        raise ValueError(f"Unsupported rank target mode: {mode!r}")
+
+    target = target.detach()
+    loss = F.mse_loss(torch.sigmoid(selected_coarse_conf_logits.view(-1)), target)
+    return loss, target, fine_dist

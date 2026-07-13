@@ -6,11 +6,7 @@ data:
   root: ${paths.data_dir}/data
   graph_info:
     max_neighbours: 24
-    number_of_global_nodes: 8
     neigh_dist_cutoff: 12
-  random_rotations: false
-  sample_radius: false
-  global_node_subsample_size: 1.0
 
 model:
   compile: false

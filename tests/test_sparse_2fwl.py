@@ -222,7 +222,7 @@ def test_virtual_slot_embedding_can_be_disabled():
         use_virtual_slot_embedding=False,
     )
 
-    assert not hasattr(model, "virtual_slot_embedding")
+    assert not hasattr(model.core, "virtual_slot_embedding")
 
 
 def test_mixed_precision_forward_and_backward():

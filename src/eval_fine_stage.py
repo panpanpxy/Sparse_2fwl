@@ -64,6 +64,17 @@ def _dataloader_items(datamodule: Any, split: str):
     if hasattr(datamodule, "test_dataloader_indices"):
         mapping = datamodule.test_dataloader_indices
         return [(name, loaders[index]) for name, index in mapping.items()]
+    if len(loaders) == 2:
+        return [
+            ("coach420", loaders[0]),
+            ("holo4k", loaders[1]),
+        ]
+    if len(loaders) == 3:
+        return [
+            ("coach420", loaders[0]),
+            ("holo4k", loaders[1]),
+            ("pdbbind2020", loaders[2]),
+        ]
     return [(f"test_{idx}", loader) for idx, loader in enumerate(loaders)]
 
 
@@ -132,8 +143,15 @@ def _restore_from_wandb_run(cfg: DictConfig) -> None:
 
     if bool(cfg.get("merge_wandb_data", True)) and cfg_wandb.get("data") is not None:
         current_data = OmegaConf.create(OmegaConf.to_container(cfg.data, resolve=False))
+        eval_data_target = current_data.get("_target_")
         cfg.data = OmegaConf.create(OmegaConf.to_container(cfg_wandb.data, resolve=False))
         _apply_explicit_data_overrides(cfg, current_data, override_keys)
+        if (
+            eval_data_target is not None
+            and "data" not in override_keys
+            and "data._target_" not in override_keys
+        ):
+            cfg.data._target_ = eval_data_target
         cfg.data.batch_size = cfg.eval.batch_size
         cfg.data.shuffle = False
 

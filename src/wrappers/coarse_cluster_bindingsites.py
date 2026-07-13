@@ -17,6 +17,7 @@ from src.modules.pocket_clustering import probability_nms_pocket_candidates
 from src.modules.binding_site_confusion import (
     BinaryResidueConfusion,
     CenterDetectionConfusion,
+    ProposalCoverageRecall,
     save_confusion_json,
 )
 from src.wrappers.base import WrapperBase
@@ -162,8 +163,78 @@ class CoarseClusterBindingSitesWrapper(WrapperBase):
                 for threshold in (4, 8, 12, 16, 20)
             }
         )
+        self.proposal_coverage = nn.ModuleDict(
+            {
+                f"top{top_n}_{threshold}A": ProposalCoverageRecall(
+                    threshold=float(threshold),
+                    top_n=top_n,
+                )
+                for top_n in (4, 8, 16)
+                for threshold in (4, 8, 12, 16, 20)
+            }
+        )
+
+    def _pool_candidate_features(
+        self,
+        centers,
+        mask,
+        residue_features,
+        residue_pos,
+        residue_prob,
+        batch_atom,
+    ):
+        """Build candidate embeddings for clustered centers from residue features."""
+        batch_size, num_candidates, _ = centers.shape
+        feature_dim = residue_features.size(-1)
+        candidate_features = residue_features.new_zeros(
+            batch_size,
+            num_candidates,
+            feature_dim,
+        )
+        center_radius = float(self.hparams.proposal.center_radius)
+        weight_power = float(self.hparams.proposal.weight_power)
+
+        for graph_idx in range(batch_size):
+            residue_idx = torch.where(batch_atom == graph_idx)[0]
+            if residue_idx.numel() == 0:
+                continue
+
+            pos_g = residue_pos[residue_idx]
+            feat_g = residue_features[residue_idx]
+            prob_g = residue_prob[residue_idx].view(-1)
+
+            for candidate_idx in range(num_candidates):
+                if not bool(mask[graph_idx, candidate_idx]):
+                    continue
+
+                distances = torch.norm(
+                    pos_g - centers[graph_idx, candidate_idx].view(1, 3),
+                    dim=-1,
+                )
+                local_mask = distances <= center_radius
+                if not local_mask.any():
+                    nearest = distances.argmin()
+                    local_mask = torch.zeros_like(distances, dtype=torch.bool)
+                    local_mask[nearest] = True
+
+                local_dist = distances[local_mask]
+                local_prob = prob_g[local_mask].clamp_min(1e-6)
+                local_feat = feat_g[local_mask]
+                weights = local_prob.pow(weight_power) * torch.exp(
+                    -local_dist / max(center_radius, 1e-6)
+                )
+                weights = weights / weights.sum().clamp_min(1e-6)
+                candidate_features[graph_idx, candidate_idx] = (
+                    weights.unsqueeze(-1) * local_feat
+                ).sum(dim=0)
+
+        return candidate_features
 
     def forward(self, batch):
+        if "global_node" in batch.node_types:
+            raise ValueError(
+                "CoarseClusterBindingSitesWrapper requires a residue-only batch."
+            )
         x_atom = batch.x_dict["atom"]
 
         # Scaled coordinates only for EGNN message passing.
@@ -201,6 +272,14 @@ class CoarseClusterBindingSitesWrapper(WrapperBase):
         out["coarse_centers"] = clustering["centers"]
         out["coarse_confidence"] = clustering["confidence"]
         out["coarse_mask"] = clustering["mask"]
+        out["coarse_features"] = self._pool_candidate_features(
+            centers=clustering["centers"],
+            mask=clustering["mask"],
+            residue_features=out["residue_features"],
+            residue_pos=pos_atom_physical,
+            residue_prob=seg_prob,
+            batch_atom=batch_atom,
+        )
 
         return out
 
@@ -304,6 +383,15 @@ class CoarseClusterBindingSitesWrapper(WrapperBase):
                 pred_mask=mask,
             )
 
+        for metric in self.proposal_coverage.values():
+            metric.update(
+                pred_centers=centers,
+                pred_confidence=conf,
+                gt_centers=batch["atom"].bindingsite_center,
+                gt_batch=batch["atom"]["bindingsite_center_batch"],
+                pred_mask=mask,
+            )
+
         self.log("val/dcc", self.val_dcc, on_step=False, on_epoch=True)
         self.log("val/dca", self.val_dca, on_step=False, on_epoch=True)
         self.log("val/dcc_ranked", self.val_dcc_ranked, on_step=False, on_epoch=True)
@@ -315,6 +403,9 @@ class CoarseClusterBindingSitesWrapper(WrapperBase):
         proposal_results = {
             name: metric.compute() for name, metric in self.proposal_confusions.items()
         }
+        coverage_results = {
+            name: metric.compute() for name, metric in self.proposal_coverage.items()
+        }
 
         self.log("val/residue_precision", residue_result["precision"], sync_dist=True)
         self.log("val/residue_recall", residue_result["recall"], sync_dist=True)
@@ -325,12 +416,26 @@ class CoarseClusterBindingSitesWrapper(WrapperBase):
             self.log(f"val/proposal_{name}_recall", result["recall"], sync_dist=True)
             self.log(f"val/proposal_{name}_f1", result["f1"], sync_dist=True)
 
+        for name, result in coverage_results.items():
+            self.log(
+                f"val/crop_recall_{name}",
+                result["recall"],
+                sync_dist=True,
+            )
+
         if self.trainer.is_global_zero:
             print("\n[Coarse Cluster] residue-level:")
             print({k: float(v.detach().cpu()) for k, v in residue_result.items()})
 
             print("\n[Coarse Cluster] proposal recall:")
             for name, result in proposal_results.items():
+                print(
+                    name + ":",
+                    {k: float(v.detach().cpu()) for k, v in result.items()},
+                )
+
+            print("\n[Coarse Cluster] independent GT crop coverage:")
+            for name, result in coverage_results.items():
                 print(
                     name + ":",
                     {k: float(v.detach().cpu()) for k, v in result.items()},
@@ -352,7 +457,17 @@ class CoarseClusterBindingSitesWrapper(WrapperBase):
                     }
                     for name, result in proposal_results.items()
                 },
-                "note": "Center-level TN is undefined for 3D point-set prediction.",
+                **{
+                    f"crop_coverage_{name}": {
+                        k: float(v.detach().cpu()) for k, v in result.items()
+                    }
+                    for name, result in coverage_results.items()
+                },
+                "note": (
+                    "proposal_* uses greedy one-to-one center matching; "
+                    "crop_coverage_* checks every GT independently and allows "
+                    "one proposal to cover multiple GT centers."
+                ),
             }
             with out_path.open("w") as f:
                 json.dump(payload, f, indent=2)
@@ -360,4 +475,6 @@ class CoarseClusterBindingSitesWrapper(WrapperBase):
 
         self.val_residue_confusion.reset()
         for metric in self.proposal_confusions.values():
+            metric.reset()
+        for metric in self.proposal_coverage.values():
             metric.reset()

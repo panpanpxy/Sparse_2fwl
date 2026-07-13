@@ -1,0 +1,17 @@
+_target_: src.datasets.binding_dataset.FineBindingDataModule
+
+root: ${paths.data_dir}/vnegnn
+
+graph_info:
+  _target_: src.datasets.utils.ResidueGraphInfo
+  max_neighbours: 24
+  neigh_dist_cutoff: 12
+
+train_valid_split: ${train_valid_split}
+n_jobs: 30
+batch_size: 8
+shuffle: true
+num_workers: 4
+persistent_workers: true
+pin_memory: true
+prefetch_factor: 2

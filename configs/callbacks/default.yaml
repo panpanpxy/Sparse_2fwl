@@ -1,5 +1,6 @@
 defaults:
   - model_checkpoint
+  - early_stopping
   # - config_lr_scheduler
   - learning_rate_monitor
   - model_summary
@@ -14,6 +15,12 @@ model_checkpoint:
   mode: max
   save_last: True
   auto_insert_metric_name: False
+
+early_stopping:
+  monitor: ${callbacks.model_checkpoint.monitor}
+  mode: ${callbacks.model_checkpoint.mode}
+  patience: 10
+  verbose: True
 
 model_summary:
   max_depth: -1

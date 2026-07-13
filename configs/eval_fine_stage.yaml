@@ -2,7 +2,7 @@
 
 defaults:
   - _self_
-  - data: default
+  - data: fine_stage
   - model: coarse_to_fine_fine
   - trainer: default
   - paths: default

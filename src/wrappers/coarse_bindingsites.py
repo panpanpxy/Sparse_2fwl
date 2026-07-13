@@ -197,6 +197,8 @@ class CoarseBindingSitesWrapper(WrapperBase):
 
 
     def forward(self, batch: Dict[str, Tensor]) -> Dict[str, Tensor]:
+        if "global_node" in batch.node_types:
+            raise ValueError("CoarseBindingSitesWrapper requires a residue-only batch.")
         x_atom = batch.x_dict["atom"]
         pos_atom = batch.pos_dict["atom"] / self.hparams.scaling_factor
         edge_index_atom_atom = batch.edge_index_dict[("atom", "to", "atom")]

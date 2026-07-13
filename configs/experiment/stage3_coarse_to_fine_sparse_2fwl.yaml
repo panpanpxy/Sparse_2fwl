@@ -1,0 +1,59 @@
+# @package _global_
+
+defaults:
+  - default
+  - override /data: fine_stage
+  - override /model: coarse_to_fine_stage3
+
+train_valid_split: scpdb
+
+stage3:
+  top_k: 8
+  crop_radius: 16.0
+  p_tf: 0.0
+  include_coarse_seg_prob: true
+  include_coarse_residue_features: true
+  include_coarse_candidate_features: true
+  learn_candidate_encoder: true
+  raw_input_features: 1301
+  coarse_residue_feature_dim: 128
+  coarse_feature_dim: 128
+  candidate_encoder_hidden_dim: 128
+  candidate_encoder_dropout: 0.1
+  rank_target_mode: exp
+  rank_tau: 4.0
+  rank_threshold: 4.0
+  gamma: 4.0
+  c0: 0.001
+  lambda_seg_c: 1.0
+  lambda_dist_c: 1.0
+  lambda_conf_c: 1.0
+  lambda_seg_f: 1.0
+  lambda_dist_f: 1.0
+  lambda_conf_f: 1.0
+  lambda_rank: 0.1
+  freeze_coarse_encoder: false
+  freeze_coarse_seg_head: false
+  freeze_fine_backbone: false
+  coarse_lr: 0.00001
+  fine_lr: 0.0001
+  adapter_lr: 0.0001
+  debug_gradient_flow: false
+
+model:
+  stage3: ${stage3}
+
+logger:
+  wandb:
+    name: stage3_coarse_to_fine_sparse_2fwl_${train_valid_split}
+    project: vnegnn
+
+data:
+  graph_info:
+    max_neighbours: 24
+    neigh_dist_cutoff: 12
+  batch_size: 8
+
+trainer:
+  precision: 16-mixed
+  accumulate_grad_batches: 4
